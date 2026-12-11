@@ -5,7 +5,7 @@ import {
   ListTree, PanelLeft, Pencil, Plus, Rows2, Save, Search, Settings2, SplitSquareHorizontal, X,
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
-import type { CSSProperties, FormEvent, KeyboardEvent, PointerEvent } from 'react'
+import type { CSSProperties, DragEvent, FormEvent, KeyboardEvent, PointerEvent } from 'react'
 import { Directory } from './Directory'
 import { DocumentPane, type DocumentPaneHandle } from './DocumentPane'
 import { resolveLanguage, translate, type Language, type Message } from './i18n'
@@ -21,6 +21,7 @@ type Question = { title: Message; description: Message; choices: Choice[]; finis
 type Menu = 'preview' | 'groups' | 'settings' | 'drafts'
 type Context = { kind: 'tab'; id: string; x: number; y: number } |
   { kind: 'entry'; workspaceId: string; entry?: Entry; x: number; y: number }
+type TabDrag = { id: string; from: GroupId }
 
 type EntryOperation =
   | { action: 'create'; workspaceId: string; parent: string; directory: boolean }
@@ -58,6 +59,13 @@ const kinds = [
   ['down', 'Stacked', Rows2],
 ] as const
 
+const tabDragType = 'application/x-typo-tab'
+
+function paneAt(target: EventTarget | null): GroupId | undefined {
+  const pane = target instanceof Element ? target.closest<HTMLElement>('[data-pane]')?.dataset.pane : undefined
+  if (pane === 'first' || pane === 'second') return pane
+}
+
 function isMarkdown(file: DocumentFile) {
   return file.kind ? file.kind === 'markdown' : !file.path || /\.(?:md|markdown)$/i.test(file.name)
 }
@@ -93,6 +101,9 @@ export function App() {
   const [notice, setNotice] = useState('')
   const [menu, setMenu] = useState<Menu | null>(null)
   const [context, setContext] = useState<Context | null>(null)
+  const tabDrag = useRef<TabDrag | null>(null)
+  const [draggedTab, setDraggedTab] = useState<string>()
+  const [dropPane, setDropPane] = useState<GroupId>()
   const [question, setQuestion] = useState<Question | null>(null)
   const [entryOperation, setEntryOperation] = useState<EntryOperation | null>(null)
   const [entryName, setEntryName] = useState('')
@@ -131,6 +142,8 @@ export function App() {
 
   function dispatch(action: WorkspaceAction) {
     const next = workspaceLayout(currentLayout.current, action)
+    const drag = tabDrag.current
+    if (drag && (!next.second || groupOf(next, drag.id) !== drag.from)) endTabDrag()
     currentLayout.current = next
     setLayout(next)
     return next
@@ -692,9 +705,79 @@ export function App() {
     if (!state.second) {
       dispatch({ type: 'split', direction: state.direction, moveActive: false })
     }
-    const next = dispatch({ type: 'move', id, to: from === 'first' ? 'second' : 'first' })
-    focusPane(activeTab(next))
     setContext(null)
+    moveToPane(id, from, from === 'first' ? 'second' : 'first')
+  }
+
+  function moveToPane(id: string, from: GroupId, to: GroupId) {
+    const move = () => {
+      const state = currentLayout.current
+      if (from === to || !state[to] || groupOf(state, id) !== from || closing.current.has(id)) return
+      focusPane(activeTab(dispatch({ type: 'move', id, to })))
+    }
+    const focused = activeTab(currentLayout.current)
+    const pane = focused ? panes.current.get(focused) : undefined
+    if (pane) pane.afterInput(move)
+    else move()
+  }
+
+  function startTabDrag(event: DragEvent<HTMLButtonElement>, id: string) {
+    const state = currentLayout.current
+    const from = groupOf(state, id)
+    if (!state.second || !from || closing.current.has(id)) {
+      event.preventDefault()
+      return
+    }
+    event.dataTransfer.setData(tabDragType, id)
+    event.dataTransfer.effectAllowed = 'move'
+    tabDrag.current = { id, from }
+    setDraggedTab(id)
+    setDropPane(undefined)
+    setMenu(null)
+    setContext(null)
+  }
+
+  function endTabDrag() {
+    if (!tabDrag.current) return
+    tabDrag.current = null
+    setDraggedTab(undefined)
+    setDropPane(undefined)
+  }
+
+  function internalTabDrag(event: DragEvent<HTMLDivElement>) {
+    if (event.dataTransfer.types.includes(tabDragType)) return tabDrag.current
+  }
+
+  function tabDropTarget(drag: TabDrag, target: EventTarget | null) {
+    const state = currentLayout.current
+    const to = paneAt(target)
+    if (to && to !== drag.from && state.second && groupOf(state, drag.id) === drag.from && !closing.current.has(drag.id)) return to
+  }
+
+  function overTabDropTarget(event: DragEvent<HTMLDivElement>) {
+    const drag = internalTabDrag(event)
+    if (!drag) return
+    const to = tabDropTarget(drag, event.target)
+    // Handle internal drags before they reach CodeMirror's text and file drop handlers.
+    event.preventDefault()
+    event.stopPropagation()
+    event.dataTransfer.dropEffect = to ? 'move' : 'none'
+    setDropPane(to)
+  }
+
+  function leaveTabDropTarget(event: DragEvent<HTMLDivElement>) {
+    const drag = internalTabDrag(event)
+    if (drag) setDropPane(tabDropTarget(drag, event.relatedTarget))
+  }
+
+  function dropTab(event: DragEvent<HTMLDivElement>) {
+    const drag = internalTabDrag(event)
+    if (!drag) return
+    event.preventDefault()
+    event.stopPropagation()
+    const to = tabDropTarget(drag, event.target)
+    endTabDrag()
+    if (to && event.dataTransfer.getData(tabDragType) === drag.id) moveToPane(drag.id, drag.from, to)
   }
 
   function find() {
@@ -923,14 +1006,16 @@ export function App() {
         </div>
       </aside>}
 
-      <div className="workspace-main">
+      <div className="workspace-main" onDragOverCapture={overTabDropTarget} onDragLeaveCapture={leaveTabDropTarget}
+        onDropCapture={dropTab} onDragEnd={endTabDrag}>
         {(layout.first.tabs.length > 0 || layout.second) && <nav className={`tabbar ${layout.second && layout.direction === 'right' ? 'tabs-right' : ''}`}
           style={{ '--group-percent': `${layout.ratio * 100}%` } as CSSProperties} aria-label={t('Open tabs')}>
           <div className="tab-list">
             {(['first', 'second'] as const).map(groupId => {
               const group = layout[groupId]
               if (!group) return null
-              return <div key={groupId} className={`tab-group ${layout.focused === groupId ? 'is-focused' : ''}`}>
+              return <div key={groupId} data-pane={groupId}
+                className={`tab-group ${layout.focused === groupId ? 'is-focused' : ''} ${dropPane === groupId ? 'is-drop-target' : ''}`}>
                 {layout.second && <button className="tab-group-label" onClick={() => focusGroup(groupId, undefined, true)}>
                   {t(groupId === 'first' ? 'First pane' : 'Second pane')}
                 </button>}
@@ -944,6 +1029,8 @@ export function App() {
                     }}>
                       <button id={'tab-' + id} className="tab-content" role="tab" aria-selected={active}
                         aria-controls={'file-' + id} title={record.file.path ?? record.file.name} tabIndex={active ? 0 : -1}
+                        draggable={!!layout.second} data-dragging={draggedTab === id || undefined}
+                        onDragStart={event => startTabDrag(event, id)}
                         onClick={() => focusGroup(groupId, id, true)} onKeyDown={event => tabKeys(event, groupId, id)}>
                         <FileText /><span className="tab-name">{record.file.name}</span>
                         {record.dirty && <span className="dirty-mark" aria-label={t('Unsaved changes')} />}
@@ -971,7 +1058,8 @@ export function App() {
             const group = layout[groupId]
             if (!group || group.active) return null
             const pos = groupId === 'first' ? 1 : 3
-            return <div key={groupId} className={`file-surface empty-surface ${layout.focused === groupId ? 'is-focused' : ''}`}
+            return <div key={groupId} data-pane={groupId}
+              className={`file-surface empty-surface ${layout.focused === groupId ? 'is-focused' : ''} ${dropPane === groupId ? 'is-drop-target' : ''}`}
               style={{ gridColumn: layout.direction === 'down' ? 1 : pos, gridRow: layout.direction === 'down' ? pos : 1 }}
               onPointerDown={() => focusGroup(groupId)}>
               <section className="welcome"><div className="welcome-content">
@@ -996,10 +1084,11 @@ export function App() {
             const visible = layout[owner]?.active === id
             const pos = owner === 'first' ? 1 : 3
             const active = visible && layout.focused === owner
-            return <section id={'file-' + id} key={id} role="tabpanel" aria-labelledby={'tab-' + id} hidden={!visible}
+            return <section id={'file-' + id} key={id} role="tabpanel" aria-labelledby={'tab-' + id} hidden={!visible} data-pane={owner}
               style={{ gridColumn: layout.direction === 'down' ? 1 : pos, gridRow: layout.direction === 'down' ? pos : 1 }}
-              className={`file-surface ${active ? 'is-focused' : ''}`}>
+              className={`file-surface ${active ? 'is-focused' : ''} ${visible && dropPane === owner ? 'is-drop-target' : ''}`}>
               {layout.second && <button className="file-surface-header" title={t('Switch to this pane')}
+                draggable data-dragging={draggedTab === id || undefined} onDragStart={event => startTabDrag(event, id)}
                 onClick={() => focusGroup(owner, id, true)}><FileText /><span>{record.file.name}</span></button>}
               <DocumentPane
                 ref={handle => { if (handle) panes.current.set(id, handle); else panes.current.delete(id) }}

@@ -493,6 +493,18 @@ kbd { margin-left: auto; font-size: 11px; font-family: var(--source-font); paddi
 .file-surface-header .icon-button { width: 23px; height: 23px; margin-inline-start: auto; }
 .file-surface.is-focused > .file-surface-header { background: var(--accent-wash); color: var(--accent-ink); }
 .group-space:not(.group-right, .group-down) > .file-surface > .file-surface-header { display: none; }
+.tab-content[draggable="true"], .file-surface-header[draggable="true"] { cursor: grab; }
+.tab-content[data-dragging="true"], .file-surface-header[data-dragging="true"] { opacity: .55; }
+.tab-group.is-drop-target, .file-surface.is-drop-target { position: relative; }
+.tab-group.is-drop-target { background: var(--accent-wash); }
+.tab-group.is-drop-target::after, .file-surface.is-drop-target::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  border: 2px solid var(--accent);
+  pointer-events: none;
+}
 
 @container (max-width: 420px) {
   .markdown-body h1 { font-size: clamp(26px, 9cqi, 34px); }

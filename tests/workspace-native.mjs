@@ -125,6 +125,31 @@ async function selectTab(name) {
   `, name), `Tab not selected: ${name}`)
 }
 
+async function dragBetweenPanes(from, to) {
+  assert.equal(await js(`
+    const source = document.querySelector(arguments[0]);
+    const target = document.querySelector(arguments[1]);
+    if (!source?.draggable || !target?.getClientRects().length) return false;
+    const dataTransfer = new DataTransfer();
+    const dispatch = (node, type) => node.dispatchEvent(new DragEvent(type, {
+      dataTransfer, bubbles: true, cancelable: true,
+    }));
+    if (!dispatch(source, 'dragstart')) return false;
+    dispatch(target, 'dragenter');
+    const accepted = !dispatch(target, 'dragover');
+    if (accepted) dispatch(target, 'drop');
+    dispatch(source, 'dragend');
+    return accepted;
+  `, from, to), true, `Could not drag from ${from} to ${to}`)
+}
+
+function selectedTabInPane(name, pane) {
+  return js(`
+    const tab = document.querySelector('.tab-group[data-pane="' + arguments[0] + '"] [role=tab][aria-selected="true"]');
+    return tab?.querySelector('.tab-name')?.textContent === arguments[1];
+  `, pane, name)
+}
+
 async function insert(text) {
   await eventually(() => js(`
     const node = document.querySelector(arguments[0]);
@@ -297,15 +322,38 @@ try {
     await selectTab('Options.json')
     await split('right')
     await screenshot('file-split-right.png')
+    await dragBetweenPanes(
+      '.tab-group[data-pane="first"] [role=tab][title$="Overview.md"]',
+      '.file-surface[data-pane="second"]:not([hidden]) .cm-content',
+    )
+    await eventually(() => selectedTabInPane('Overview.md', 'second'), 'Dragging the tab did not activate it in the right pane')
+    await eventually(() => sourceContains('unsaved-workspace-draft'), 'Dragging the tab lost its unsaved edit')
+
     await split('down')
     await screenshot('file-split-down.png')
+    await dragBetweenPanes(
+      '.file-surface[data-pane="second"]:not([hidden]) .file-surface-header',
+      '.tab-group[data-pane="first"] [role=tablist]',
+    )
+    await eventually(() => selectedTabInPane('Overview.md', 'first'), 'Dragging the header did not activate its tab in the top pane')
+    await eventually(() => sourceContains('unsaved-workspace-draft'), 'Dragging the header lost its unsaved edit')
+
     await js(`
-      [...document.querySelectorAll('[role=tab]')].find(node => node.querySelector('.tab-name')?.textContent === 'Overview.md')
+      [...document.querySelectorAll('[role=tab]')].find(node => node.querySelector('.tab-name')?.textContent === 'Options.json')
         .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 135, clientY: 90 }));
     `)
     await click('Move to other pane', '.tab-context button')
-    assert.ok(await js('return !!document.querySelector(arguments[0])', '[aria-label="Second pane"] [role=tab][title$="Overview.md"]'))
-    assert.ok(await sourceContains('unsaved-workspace-draft'))
+    await eventually(() => selectedTabInPane('Options.json', 'first'), 'The context menu did not move its tab to the top pane')
+    await dragBetweenPanes(
+      '.tab-group[data-pane="first"] [role=tab][title$="Overview.md"]',
+      '.empty-surface[data-pane="second"] .welcome-content',
+    )
+    await eventually(() => selectedTabInPane('Overview.md', 'second'), 'Dropping into the empty bottom pane did not move the tab')
+    await eventually(() => sourceContains('unsaved-workspace-draft'), 'Dropping into the empty pane lost the unsaved edit')
+    assert.ok(await js('return !!document.querySelector(arguments[0])', '.tab-group[data-pane="second"] [role=tab][title$="Overview.md"] .dirty-mark'))
+    assert.equal(await readFile(markdown, 'utf8'), initialMarkdown)
+    console.log('Dragging a dirty tab and its pane header across both split layouts and into an empty pane passed')
+
     await click('Split files')
     await click('Merge panes', '.popover button')
     await eventually(() => js('return !document.querySelector(".group-separator")'), 'Merge did not restore a single file pane')
@@ -319,7 +367,7 @@ try {
     cocoa('set frontmost of targetProcess to true\nkeystroke "w" using command down')
     await eventually(async () => !(await tabs()).includes('Notes.txt'), 'Native Command-W did not close the active tab')
     assert.deepEqual((await tabs()).sort(), ['Options.json', 'Overview.md'])
-    console.log('Both native split layouts, moving a dirty tab, merging, canceling close, and Command-W passed')
+    console.log('Context menu move, merging, canceling close, and Command-W passed')
 
     await click('Toggle sidebar')
     await click('Open folder', '.sidebar button')
