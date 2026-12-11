@@ -1,0 +1,122 @@
+name: Draft macOS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag on the selected main commit (for example v0.3.2)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: macos-release
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 90
+    environment: macos-release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify the release tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "$(git rev-parse --verify "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA"
+          node --input-type=commonjs - <<'JS'
+          const fs = require('node:fs')
+          const version = process.env.TAG.slice(1)
+          const files = ['package.json', 'package-lock.json', 'src-tauri/tauri.conf.json']
+          const cargo = fs.readFileSync('src-tauri/Cargo.toml', 'utf8')
+          if (files.some(path => JSON.parse(fs.readFileSync(path, 'utf8')).version !== version) ||
+              cargo.match(/^version = "([^"]+)"/m)?.[1] !== version) {
+            throw new Error('The tag does not match the package versions')
+          }
+          JS
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.92.0 --profile minimal --component rustfmt --component clippy
+          rustup override set 1.92.0
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+      - run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+      - run: cargo clippy --locked --manifest-path src-tauri/Cargo.toml --lib -- -D warnings
+      - name: Sign, notarize and verify the installer
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_NOTARY_PRIVATE_KEY: ${{ secrets.APPLE_NOTARY_PRIVATE_KEY }}
+        run: |
+          : "${APPLE_CERTIFICATE:?Missing Developer ID certificate}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?Missing certificate password}"
+          : "${APPLE_NOTARY_PRIVATE_KEY:?Missing notarization key}"
+          credentials=$(mktemp -d "$RUNNER_TEMP/typo-signing.XXXXXX")
+          keychain="$credentials/release.keychain-db"
+          cleanup() {
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            rm -rf "$credentials"
+          }
+          trap cleanup EXIT
+          umask 077
+          password=$(openssl rand -hex 32)
+          printf '%s' "$APPLE_CERTIFICATE" | base64 -D -o "$credentials/certificate.p12"
+          printf '%s\n' "$APPLE_NOTARY_PRIVATE_KEY" > "$credentials/AuthKey.p8"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$credentials/certificate.p12" -k "$keychain" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain"
+          security list-keychains -d user -s "$keychain"
+          security find-identity -v -p codesigning "$keychain" | grep 'Developer ID Application:' > /dev/null
+          unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_NOTARY_PRIVATE_KEY
+          umask 022
+          APPLE_API_KEY_PATH="$credentials/AuthKey.p8" bash scripts/package-macos.sh --signed
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-macos-installer
+          if-no-files-found: error
+          path: |
+            src-tauri/target/release-artifacts/typo_*_aarch64.dmg
+            src-tauri/target/release-artifacts/SHA256SUMS
+  draft:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-macos-installer
+      - name: Create a GitHub Release draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          sha256sum --check SHA256SUMS
+          gh release create "$TAG" "typo_${TAG#v}_aarch64.dmg" SHA256SUMS \
+            --draft --verify-tag --title "Typo $TAG" --generate-notes
