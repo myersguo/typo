@@ -115,6 +115,46 @@ function insert(text) {
     return document.execCommand('insertText', false, arguments[0]);`, text)
 }
 
+async function checkNativeCaret() {
+  const positions = await js(`
+    const editor = document.querySelector('.cm-content')
+    editor.focus()
+    const selection = getSelection()
+    const position = () => {
+      const prefix = document.createRange()
+      prefix.setStart(editor, 0)
+      prefix.setEnd(selection.focusNode, selection.focusOffset)
+      return prefix.toString().length
+    }
+    const press = (key, modifiers = {}) => {
+      editor.dispatchEvent(new KeyboardEvent('keydown', {key, ...modifiers, bubbles: true, cancelable: true}))
+    }
+    // Start at the document beginning so the first character is ASCII.
+    press('ArrowUp', {metaKey: true})
+    const start = position()
+    press('ArrowRight')
+    const right = position()
+    press('ArrowLeft')
+    const left = position()
+    press('ArrowRight', {shiftKey: true})
+    const selected = selection.toString()
+    press('ArrowLeft')
+    press('ArrowDown')
+    const movedDown = position() > start
+    press('ArrowUp')
+    const up = position()
+    const color = getComputedStyle(editor).caretColor
+    return {
+      start, right, left, selected, movedDown, up,
+      visible: color !== 'transparent' && color !== 'rgba(0, 0, 0, 0)',
+      overlay: !!editor.closest('.cm-editor').querySelector('.cm-cursorLayer'),
+    }
+  `)
+  assert.deepEqual(positions, {
+    start: 0, right: 1, left: 0, selected: '#', movedDown: true, up: 0, visible: true, overlay: false,
+  })
+}
+
 function cocoa(keys) {
   execFileSync('/usr/bin/osascript', ['-e', `tell application "System Events"
     set frontmost of (first process whose unix id is ${ownedPid}) to true
@@ -162,6 +202,7 @@ try {
   await layout('Stacked', 'down')
   await js(`const s=document.querySelector('[role=separator]');s.focus();s.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));`)
   await mode('Edit')
+  await checkNativeCaret()
   await insert('Typed 中文 😀 ')
   await mode('Preview')
   await eventually(() => js('return document.querySelector(".markdown-body")?.textContent.includes("Typed 中文 😀")'), 'Latest edit not in preview')

@@ -6,7 +6,7 @@ import { languages } from '@codemirror/language-data'
 import { closeSearchPanel, highlightSelectionMatches, openSearchPanel, search, searchKeymap, searchPanelOpen } from '@codemirror/search'
 import { Compartment, EditorState, MapMode, StateEffect, StateField, type Transaction } from '@codemirror/state'
 import {
-  drawSelection, EditorView, highlightActiveLine, keymap, lineNumbers, type ViewUpdate,
+  EditorView, highlightActiveLine, keymap, lineNumbers, type ViewUpdate,
 } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
 import type { Anchor, Snapshot } from './platform'
@@ -114,12 +114,11 @@ const sourceTheme = EditorView.theme({
   '&.cm-focused': { outline: 'none' },
   '.cm-scroller': { overflow: 'auto', overscrollBehavior: 'contain' },
   '.cm-content': { boxSizing: 'border-box', caretColor: 'var(--accent-ink)' },
-  '.cm-cursor': { borderLeftColor: 'var(--accent-ink)' },
   '.cm-gutters': { color: 'var(--muted)', backgroundColor: 'transparent', border: '0' },
   '.cm-lineNumbers .cm-gutterElement': { minWidth: '28px', padding: '0 5px 0 8px' },
   '.cm-activeLine': { backgroundColor: 'transparent' },
   '.cm-focused .cm-activeLine': { backgroundColor: 'var(--code-bg)' },
-  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground, .cm-content ::selection':
+  '.cm-content::selection, .cm-content ::selection':
     { backgroundColor: 'var(--selection) !important' },
   '.cm-searchMatch': { backgroundColor: 'var(--warning-bg)', color: 'var(--warning-ink)' },
   '.cm-searchMatch.cm-searchMatch-selected': { outline: '1px solid var(--focus)' },
@@ -189,7 +188,6 @@ export function createEditorState(
       lineEndings.init(() => ({ values: initial.lineEndings, preferred: preferredEnding(initial.lineEndings) })),
       invertedEffects.of(invertEndings),
       history(),
-      drawSelection(),
       lineNumbers(),
       highlightActiveLine(),
       highlightSelectionMatches(),
