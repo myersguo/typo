@@ -1,6 +1,6 @@
 {
   "name": "typo",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,6 +10,7 @@
     "tauri": "tauri",
     "test:native": "node tests/native.mjs",
     "test:workspace": "node tests/workspace-native.mjs",
+    "test:autosave": "node tests/autosave-native.mjs",
     "test:markdown-features": "node tests/markdown-features-native.mjs"
   },
   "dependencies": {

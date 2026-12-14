@@ -104,10 +104,40 @@ async function mode(name) {
   await button(name)
   await eventually(() => js('return document.querySelector(".panes")?.classList.contains(arguments[0])', `mode-${name.toLowerCase()}`), `Mode ${name} did not switch`)
 }
-async function layout(name, expected) {
+async function layout(name) {
   await button('Preview layout')
   await button(name)
-  await eventually(() => js('return document.querySelector(".panes")?.classList.contains(arguments[0])', `direction-${expected}`), `Layout ${name} did not switch`)
+  await expectLayout(name)
+}
+async function expectLayout(name) {
+  await eventually(() => js(`
+    const panes = document.querySelector('.panes.mode-split');
+    const edit = panes?.querySelector('.source-pane')?.getBoundingClientRect();
+    const preview = panes?.querySelector('.render-pane')?.getBoundingClientRect();
+    if (!edit?.width || !edit.height || !preview?.width || !preview.height) return false;
+    if (arguments[0] === 'Edit on top' || arguments[0] === 'Edit on bottom') {
+      if (Math.abs(edit.left - preview.left) >= 3) return false;
+      return arguments[0] === 'Edit on top' ? edit.bottom <= preview.top : preview.bottom <= edit.top;
+    }
+    if (Math.abs(edit.top - preview.top) >= 3) return false;
+    return arguments[0] === 'Edit on left' ? edit.right <= preview.left : preview.right <= edit.left;
+  `, name), `Layout ${name} did not arrange the editor and preview correctly`)
+}
+
+function editorExtent(axis) {
+  return js('return document.querySelector(".panes.mode-split .source-pane").getBoundingClientRect()[arguments[0]]', axis)
+}
+
+function dividerValue() {
+  return js('return document.querySelector(".panes.mode-split .splitter").getAttribute("aria-valuenow")')
+}
+
+function moveSplitDivider(key) {
+  return js(`
+    const divider = document.querySelector('.panes.mode-split [role=separator]');
+    divider.focus();
+    divider.dispatchEvent(new KeyboardEvent('keydown', { key: arguments[0], bubbles: true, cancelable: true }));
+  `, key)
 }
 
 function insert(text) {
@@ -199,11 +229,30 @@ try {
   await button('Save document')
   assert.deepEqual(await readFile(doc), initial)
 
-  await layout('Stacked', 'down')
-  await js(`const s=document.querySelector('[role=separator]');s.focus();s.dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));`)
+  await layout('Edit on top')
   await mode('Edit')
   await checkNativeCaret()
   await insert('Typed 中文 😀 ')
+  await mode('Split')
+  await expectLayout('Edit on top')
+  const originalHeight = await editorExtent('height')
+  await moveSplitDivider('ArrowDown')
+  const tallerEditor = await eventually(async () => {
+    const height = await editorExtent('height')
+    return height > originalHeight + 3 ? height : false
+  }, 'Moving the divider down did not grow the editor on top')
+  const verticalEditorShare = await dividerValue()
+  await js('window.splitEditor = document.querySelector(".cm-content")')
+  await layout('Edit on bottom')
+  assert.ok(Math.abs(await editorExtent('height') - tallerEditor) < 3, 'Swapping rows resized the editor')
+  assert.equal(await dividerValue(), verticalEditorShare, 'Swapping rows changed the announced editor share')
+  assert.equal(await js(`
+    const editor = document.querySelector('.cm-content');
+    return editor === window.splitEditor && editor.textContent.includes('Typed 中文 😀');
+  `), true, 'Swapping rows lost the editor instance or unsaved content')
+  await capture('split-edit-bottom.png')
+  await moveSplitDivider('ArrowDown')
+  await eventually(async () => await editorExtent('height') < tallerEditor - 3, 'Moving the divider down did not shrink the editor on the bottom')
   await mode('Preview')
   await eventually(() => js('return document.querySelector(".markdown-body")?.textContent.includes("Typed 中文 😀")'), 'Latest edit not in preview')
   await button('Find')
@@ -214,14 +263,38 @@ try {
   await button('Next')
   await eventually(() => js('return /1 of 1/.test(document.querySelector(".preview-find").textContent)'), 'Preview find did not match')
   await button('Close find')
-  await layout('Side by side', 'right')
-  assert.equal(await js('return document.querySelector(".cm-content").textContent.includes("Typed 中文 😀")'), true)
+  await layout('Edit on left')
+  const originalWidth = await editorExtent('width')
+  await moveSplitDivider('ArrowRight')
+  const widerEditor = await eventually(async () => {
+    const width = await editorExtent('width')
+    return width > originalWidth + 3 ? width : false
+  }, 'Moving the divider right did not grow the editor on the left')
+  const editorShare = await dividerValue()
+  await js('window.splitEditor = document.querySelector(".cm-content")')
+  await layout('Edit on right')
+  assert.ok(Math.abs(await editorExtent('width') - widerEditor) < 3, 'Swapping sides resized the editor')
+  assert.equal(await dividerValue(), editorShare, 'Swapping sides changed the announced editor share')
+  await capture('split-edit-right.png')
+  await moveSplitDivider('ArrowRight')
+  await eventually(async () => await editorExtent('width') < widerEditor - 3, 'Moving the divider right did not shrink the editor on the right')
+  await mode('Edit')
+  await mode('Split')
+  assert.equal(await js(`
+    const editor = document.querySelector('.cm-content');
+    const edit = document.querySelector('.source-pane').getBoundingClientRect();
+    const preview = document.querySelector('.render-pane').getBoundingClientRect();
+    return editor === window.splitEditor && editor.textContent.includes('Typed 中文 😀') &&
+      preview.width > 0 && preview.right <= edit.left;
+  `), true, 'Switching views lost the right-side preference, editor instance, or unsaved content')
+  assert.deepEqual(await readFile(doc), initial)
+  await layout('Edit on left')
   await button('Save document')
   await eventually(async () => (await readFile(doc)).includes(Buffer.from('Typed 中文 😀')), 'Save after view switch failed')
   const changed = await readFile(doc)
   assert.equal(changed.subarray(0, 3).toString('hex'), 'efbbbf')
   assert.equal(changed.toString().includes('\r\n\r\n'), true)
-  console.log('Editor, preview, both layouts, GFM, local assets and mixed-EOL save passed')
+  console.log('Editor, preview, horizontal and vertical swaps, resize, local assets and mixed-EOL save passed')
 
   if (pinyin && !process.env.TYPO_SKIP_IME_STEPS) {
     await js(`window.typoComposition = [];
@@ -275,14 +348,14 @@ try {
   await button('Light')
   await capture('split-light.png')
   await request(`/session/${session}/window/rect`, { width: 640, height: 700 })
-  await layout('Stacked', 'down')
+  await layout('Edit on bottom')
   await eventually(() => js(`
     const root=document.querySelector('.panes'), preview=document.querySelector('.preview-scroll')
     return innerWidth<=655 && root.scrollWidth<=root.clientWidth && preview.clientHeight>=150
   `), 'The stacked viewport did not fit a narrow window')
   await capture('stacked-narrow.png')
   await request(`/session/${session}/window/rect`, { width: 1216, height: 800 })
-  await layout('Side by side', 'right')
+  await layout('Edit on left')
 
   const exerciseChoosers = !process.env.TYPO_SKIP_CHOOSER_STEPS
   if (exerciseChoosers) {
@@ -328,6 +401,7 @@ try {
   await eventually(() => js('const image=document.querySelector(\'img[alt="Image"]\');return image?.naturalWidth===1'), 'Imported image did not render')
   console.log(`Native image ${exerciseChoosers ? 'chooser' : 'paste'}, local copy and relative preview passed`)
 
+  await layout('Edit on right')
   await insert('restorable text ')
   await delay(2400)
   process.kill(ownedPid, 'SIGKILL')
@@ -338,6 +412,10 @@ try {
   await button('Recover drafts')
   await button('Markdown 验收.md')
   await eventually(() => js('return document.querySelector(".cm-content")?.textContent.includes("restorable text")'), 'Crash draft did not restore')
+  await expectLayout('Edit on right')
+  const preferences = JSON.parse(await readFile(join(work, 'state', 'config', 'preferences.json'), 'utf8'))
+  assert.deepEqual([preferences.editorSide, preferences.editorRow], ['right', 'bottom'],
+    'Switching layouts lost a horizontal or vertical placement preference')
   assert.equal((await readFile(doc, 'utf8')).includes('restorable text'), false)
   console.log('Crash draft restore passed and did not modify source')
   console.log(`Native smoke passed. Evidence and fixtures: ${work}`)

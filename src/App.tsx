@@ -1,8 +1,8 @@
-import { listen } from '@tauri-apps/api/event'
+import { listen, TauriEvent } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
   BookOpen, ChevronDown, Columns2, Ellipsis, FilePlus2, FileText, FolderOpen, FolderPlus, ImagePlus, Link2, Link2Off,
-  ListTree, PanelLeft, Pencil, Plus, Rows2, Save, Search, Settings2, SplitSquareHorizontal, X,
+  ListTree, PanelBottom, PanelLeft, PanelRight, PanelTop, Pencil, Plus, Rows2, Save, Search, Settings2, SplitSquareHorizontal, X,
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import type { CSSProperties, DragEvent, FormEvent, KeyboardEvent, PointerEvent } from 'react'
@@ -10,8 +10,9 @@ import { Directory } from './Directory'
 import { DocumentPane, type DocumentPaneHandle } from './DocumentPane'
 import { resolveLanguage, translate, type Language, type Message } from './i18n'
 import {
-  boundedRatio, defaults, errorText, isConflict, platform, preferencesFrom, sameText,
-  type Direction, type DocumentFile, type Draft, type DraftDiscard, type Entry, type Heading, type Mode,
+  AUTO_SAVE_DELAY_MS, boundedRatio, defaults, errorText, isConflict, platform, preferencesFrom, sameText,
+  type AutoSaveMode,
+  type Direction, type DocumentFile, type Draft, type DraftDiscard, type EditorRow, type EditorSide, type Entry, type Heading, type Mode,
   type Preferences, type RenamedDocument, type Snapshot, type Theme, type Workspace,
 } from './platform'
 import { activeTab, groupOf, initialLayout, workspaceLayout, type GroupId, type WorkspaceAction } from './workspace'
@@ -22,6 +23,9 @@ type Menu = 'preview' | 'groups' | 'settings' | 'drafts'
 type Context = { kind: 'tab'; id: string; x: number; y: number } |
   { kind: 'entry'; workspaceId: string; entry?: Entry; x: number; y: number }
 type TabDrag = { id: string; from: GroupId }
+type AutoSaveRequest =
+  | { mode: 'afterDelay'; revision: number }
+  | { mode: 'onFocusChange' | 'onWindowChange' }
 
 type EntryOperation =
   | { action: 'create'; workspaceId: string; parent: string; directory: boolean }
@@ -30,6 +34,8 @@ type EntryOperation =
 interface ViewSettings {
   mode: Mode
   direction: Direction
+  editorSide: EditorSide
+  editorRow: EditorRow
   right: number
   down: number
   sync: boolean
@@ -43,7 +49,9 @@ interface DocumentSession {
   view: ViewSettings
   outline: Heading[]
   timer?: number
+  autoSaveTimer?: number
   saving?: Promise<boolean>
+  savingAutomatically?: boolean
   external: boolean
   externalSequence: number
 }
@@ -54,9 +62,17 @@ const modes = [
   { id: 'split', label: 'Split', icon: SplitSquareHorizontal },
 ] as const
 
-const kinds = [
-  ['right', 'Side by side', Columns2],
-  ['down', 'Stacked', Rows2],
+const previewLayouts = [
+  { id: 'split-right', label: 'Edit on left', icon: PanelLeft, direction: 'right', editorSide: 'left' },
+  { id: 'split-left', label: 'Edit on right', icon: PanelRight, direction: 'right', editorSide: 'right' },
+  { id: 'split-down', label: 'Edit on top', icon: PanelTop, direction: 'down', editorRow: 'top' },
+  { id: 'split-up', label: 'Edit on bottom', icon: PanelBottom, direction: 'down', editorRow: 'bottom' },
+] as const
+type PreviewLayout = (typeof previewLayouts)[number]
+
+const autoSaveModes = [
+  ['off', 'Off'], ['afterDelay', 'After delay (1 second)'],
+  ['onFocusChange', 'On editor focus change'], ['onWindowChange', 'On window focus change'],
 ] as const
 
 const tabDragType = 'application/x-typo-tab'
@@ -74,6 +90,8 @@ function documentView(prefs: Preferences, creating: boolean): ViewSettings {
   return {
     mode: creating && prefs.mode === 'preview' ? 'split' : prefs.mode,
     direction: prefs.direction,
+    editorSide: prefs.editorSide,
+    editorRow: prefs.editorRow,
     right: prefs.right,
     down: prefs.down,
     sync: prefs.sync,
@@ -141,11 +159,16 @@ export function App() {
   }, [showError])
 
   function dispatch(action: WorkspaceAction) {
-    const next = workspaceLayout(currentLayout.current, action)
+    const previous = currentLayout.current
+    const next = workspaceLayout(previous, action)
     const drag = tabDrag.current
     if (drag && (!next.second || groupOf(next, drag.id) !== drag.from)) endTabDrag()
     currentLayout.current = next
     setLayout(next)
+    const leaving = activeTab(previous)
+    if (leaving && leaving !== activeTab(next) && preferences.current.autoSave === 'onFocusChange') {
+      void save(sessions.current.get(leaving), false, { mode: 'onFocusChange' })
+    }
     return next
   }
 
@@ -170,6 +193,7 @@ export function App() {
         subscribe<string>('open_failed', showError),
         subscribe<DocumentFile>('open_requested', file => { if (file) receiveOpen.current(file) }),
         subscribe('close_requested', () => operations.current('quit')),
+        subscribe(TauriEvent.WINDOW_BLUR, () => operations.current('window-blur')),
         subscribe('directory_changed', changeDirectoryVersion),
         subscribe<{ documentId: string }>('document_changed', ({ documentId }) => {
           const record = sessions.current.get(documentId)
@@ -357,12 +381,37 @@ export function App() {
     }, 2000)
   }
 
+  function canAutoSave(record: DocumentSession, request: AutoSaveRequest) {
+    const { documentId, path } = record.file
+    return preferences.current.autoSave === request.mode && !!path && record.dirty && !record.external &&
+      !quitting.current && !closing.current.has(documentId) && sessions.current.get(documentId) === record &&
+      (request.mode !== 'afterDelay' || request.revision === record.snapshot.revision)
+  }
+
+  function scheduleAutoSave(record: DocumentSession) {
+    window.clearTimeout(record.autoSaveTimer)
+    record.autoSaveTimer = undefined
+    const request = { mode: 'afterDelay', revision: record.snapshot.revision } as const
+    if (!canAutoSave(record, request)) return
+    record.autoSaveTimer = window.setTimeout(() => {
+      record.autoSaveTimer = undefined
+      void save(record, false, request)
+    }, AUTO_SAVE_DELAY_MS)
+  }
+
+  function changeAutoSave(autoSave: AutoSaveMode) {
+    if (preferences.current.autoSave === autoSave) return
+    changePreference({ autoSave })
+    for (const record of sessions.current.values()) scheduleAutoSave(record)
+  }
+
   function change(record: DocumentSession, snapshot: Snapshot) {
     const wasDirty = record.dirty
     record.dirty = !record.saved || !sameText(record.saved, snapshot)
     record.snapshot = snapshot
     if (wasDirty !== record.dirty) redraw()
     scheduleDraft(record, snapshot)
+    scheduleAutoSave(record)
     if (wasDirty && !record.dirty && !record.saving) {
       void platform.discardDraft(record.file.draftId ?? record.file.documentId, snapshot.revision).catch(showError)
     }
@@ -373,19 +422,22 @@ export function App() {
     if (ref?.isComposing()) await new Promise<void>(resolve => ref.afterInput(resolve))
   }
 
-  async function save(record: DocumentSession | undefined, as = false): Promise<boolean> {
-    if (!record) return false
+  async function save(record: DocumentSession | undefined, as = false, automatic?: AutoSaveRequest): Promise<boolean> {
+    if (!record || (automatic && !canAutoSave(record, automatic))) return false
     await finishInput(record)
     while (renameInFlight.current || record.saving) {
       if (renameInFlight.current) {
         await renameInFlight.current
       } else if (record.saving) {
-        if (as || !record.file.path) return record.saving
-        if (!await record.saving) return false
+        const pending = record.saving
+        const wasAutomatic = record.savingAutomatically
+        if ((as || !record.file.path) && !wasAutomatic) return pending
+        if (!await pending && !(as && wasAutomatic)) return false
       }
     }
     const { file } = record
     if (sessions.current.get(file.documentId) !== record) return false
+    if (automatic && !canAutoSave(record, automatic)) return false
     if (!as && file.path && !record.dirty && !record.external) return true
     const snapshot = panes.current.get(file.documentId)?.getSnapshot() ?? record.snapshot
     const observedExternal = record.externalSequence
@@ -400,8 +452,9 @@ export function App() {
         record.saved = snapshot
         record.dirty = !sameText(snapshot, record.snapshot)
         if (record.externalSequence === observedExternal) record.external = false
-        setNotice('')
+        if (!automatic) setNotice('')
         scheduleDraft(record, record.snapshot)
+        if (!record.dirty || record.autoSaveTimer === undefined) scheduleAutoSave(record)
         void refreshDrafts()
         return true
       } catch (error) {
@@ -414,10 +467,12 @@ export function App() {
         return false
       } finally {
         record.saving = undefined
+        record.savingAutomatically = undefined
         redraw()
       }
     })()
     record.saving = task
+    record.savingAutomatically = !!automatic
     redraw()
     return task
   }
@@ -450,6 +505,7 @@ export function App() {
       if (sessions.current.get(id) !== record) return
       const wasActive = activeTab(currentLayout.current) === id
       window.clearTimeout(record.timer)
+      window.clearTimeout(record.autoSaveTimer)
       sessions.current.delete(id)
       unopenedRenames.current.delete(id)
       const next = dispatch({ type: 'close', id })
@@ -460,6 +516,7 @@ export function App() {
       showError(error)
     } finally {
       closing.current.delete(id)
+      if (record.autoSaveTimer === undefined) scheduleAutoSave(record)
     }
   }
 
@@ -467,6 +524,7 @@ export function App() {
     if (quitting.current) return
     quitting.current = true
     let frozen: HTMLElement | null = null
+    let exiting = false
     try {
       if (renameInFlight.current) await renameInFlight.current
       const records = [...sessions.current.values()]
@@ -504,11 +562,17 @@ export function App() {
       frozen = appRoot.current
       if (frozen) frozen.inert = true
       await platform.confirmExit(draftsToDiscard)
+      exiting = true
     } catch (error) {
       showError(error)
     } finally {
       if (frozen) frozen.inert = false
       quitting.current = false
+      if (!exiting && preferences.current.autoSave === 'afterDelay') {
+        for (const record of sessions.current.values()) {
+          if (record.autoSaveTimer === undefined) scheduleAutoSave(record)
+        }
+      }
     }
   }
 
@@ -533,6 +597,7 @@ export function App() {
         return
       }
       window.clearTimeout(record.timer)
+      window.clearTimeout(record.autoSaveTimer)
       sessions.current.delete(documentId)
       sessions.current.set(reloaded.documentId, makeSession(reloaded, record.view))
       const next = dispatch({ type: 'replace', from: documentId, to: reloaded.documentId })
@@ -685,6 +750,11 @@ export function App() {
     else apply()
   }
 
+  function choosePreviewLayout(record: DocumentSession, option: PreviewLayout) {
+    const placement = 'editorSide' in option ? { editorSide: option.editorSide } : { editorRow: option.editorRow }
+    changeView(record, { mode: 'split', direction: option.direction, ...placement })
+  }
+
   function splitFiles(direction: Direction, id?: string) {
     setMenu(null)
     setContext(null)
@@ -787,6 +857,13 @@ export function App() {
 
   operations.current = action => {
     if (appRoot.current?.inert) return
+    if (action === 'window-blur') {
+      const mode = preferences.current.autoSave
+      if (mode === 'onFocusChange' || mode === 'onWindowChange') {
+        for (const record of sessions.current.values()) void save(record, false, { mode })
+      }
+      return
+    }
     const id = activeTab(currentLayout.current)
     const active = id ? sessions.current.get(id) : undefined
     if (action === 'new') void open(platform.newDocument, true)
@@ -805,8 +882,9 @@ export function App() {
       changePreference({ theme: action.slice(6) as Theme })
     } else if (active && isMarkdown(active.file)) {
       if (action === 'edit' || action === 'preview' || action === 'split') changeView(active, { mode: action })
-      else if (action === 'split-right' || action === 'split-down') {
-        changeView(active, { mode: 'split', direction: action === 'split-right' ? 'right' : 'down' })
+      else {
+        const option = previewLayouts.find(item => item.id === action)
+        if (option) choosePreviewLayout(active, option)
       }
     }
   }
@@ -917,9 +995,14 @@ export function App() {
             aria-expanded={menu === 'preview'} disabled={!markdown} onClick={() => startMenu('preview')}><ChevronDown /></button>
           {menu === 'preview' && session && <div className="popover" role="group" aria-label={t('Preview layout')}>
             <span className="setting-label">{t('Source & preview')}</span>
-            {kinds.map(([direction, label, Icon]) => <button key={direction}
-              aria-pressed={session.view.direction === direction && session.view.mode === 'split'}
-              onClick={() => changeView(session, { mode: 'split', direction })}><Icon />{t(label)}</button>)}
+            {previewLayouts.map(option => {
+              const { id, label, icon: Icon, direction } = option
+              const matchesPlacement = 'editorSide' in option
+                ? session.view.editorSide === option.editorSide
+                : session.view.editorRow === option.editorRow
+              return <button key={id} aria-pressed={session.view.mode === 'split' && session.view.direction === direction && matchesPlacement}
+                onClick={() => choosePreviewLayout(session, option)}><Icon />{t(label)}</button>
+            })}
             <button aria-pressed={session.view.sync}
               onClick={() => changeView(session, { sync: !session.view.sync })}>{session.view.sync ? <Link2 /> : <Link2Off />}{t('Sync scrolling')}</button>
           </div>}
@@ -957,6 +1040,11 @@ export function App() {
               aria-pressed={prefs.language === language} onClick={() => changePreference({ language })}>
               {language === 'system' ? t('Follow system') : language === 'zh' ? '简体中文' : 'English'}
             </button>)}</div>
+            <span className="setting-label">{t('Auto Save')}</span>
+            <div className="setting-options" role="group" aria-label={t('Auto Save')}>
+              {autoSaveModes.map(([mode, label]) => <button key={mode} aria-pressed={prefs.autoSave === mode}
+                onClick={() => changeAutoSave(mode)}>{t(label)}</button>)}
+            </div>
           </div>}
         </div>
       </div>
@@ -1015,10 +1103,10 @@ export function App() {
               const group = layout[groupId]
               if (!group) return null
               return <div key={groupId} data-pane={groupId}
-                className={`tab-group ${layout.focused === groupId ? 'is-focused' : ''} ${dropPane === groupId ? 'is-drop-target' : ''}`}>
-                {layout.second && <button className="tab-group-label" onClick={() => focusGroup(groupId, undefined, true)}>
-                  {t(groupId === 'first' ? 'First pane' : 'Second pane')}
-                </button>}
+                className={`tab-group ${layout.focused === groupId ? 'is-focused' : ''} ${dropPane === groupId ? 'is-drop-target' : ''}`}
+                onClick={event => {
+                  if (event.target === event.currentTarget) focusGroup(groupId, undefined, true)
+                }}>
                 <div className="group-tab-list" role="tablist" aria-label={t(layout.second ? groupId === 'first' ? 'First pane' : 'Second pane' : 'Open tabs')}>
                   {group.tabs.map(id => {
                     const record = sessions.current.get(id)
@@ -1093,9 +1181,12 @@ export function App() {
               <DocumentPane
                 ref={handle => { if (handle) panes.current.set(id, handle); else panes.current.delete(id) }}
                 file={record.file} active={visible} focused={active} language={locale}
-                mode={record.view.mode} direction={record.view.direction}
+                mode={record.view.mode} direction={record.view.direction} editorSide={record.view.editorSide}
+                editorRow={record.view.editorRow}
                 ratio={record.view[record.view.direction]} sync={record.view.sync}
-                onFocus={() => focusGroup(owner, id)} onChange={snapshot => change(record, snapshot)}
+                onFocus={() => focusGroup(owner, id)}
+                onEditorBlur={() => void save(record, false, { mode: 'onFocusChange' })}
+                onChange={snapshot => change(record, snapshot)}
                 onOutline={items => { record.outline = items; if (activeTab(currentLayout.current) === id) redraw() }}
                 onOpenDocumentLink={(reference, fragment) => { void openDocumentLink(id, reference, fragment) }}
                 onRatio={ratio => changeView(record, { [record.view.direction]: ratio })}

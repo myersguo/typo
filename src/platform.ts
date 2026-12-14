@@ -70,22 +70,29 @@ export interface Heading {
 
 export type Mode = 'edit' | 'preview' | 'split'
 export type Direction = 'right' | 'down'
+export type EditorSide = 'left' | 'right'
+export type EditorRow = 'top' | 'bottom'
 export type Theme = 'system' | 'light' | 'dark'
+export type AutoSaveMode = 'off' | 'afterDelay' | 'onFocusChange' | 'onWindowChange'
+export const AUTO_SAVE_DELAY_MS = 1000
 
 export interface Preferences {
   mode: Mode
   direction: Direction
+  editorSide: EditorSide
+  editorRow: EditorRow
   right: number
   down: number
   sync: boolean
   theme: Theme
   sidebar: boolean
   language: Language
+  autoSave: AutoSaveMode
 }
 
 export const defaults: Preferences = {
-  mode: 'split', direction: 'right', right: 0.5, down: 0.5,
-  sync: true, theme: 'system', sidebar: false, language: 'system',
+  mode: 'split', direction: 'right', editorSide: 'left', editorRow: 'top', right: 0.5, down: 0.5,
+  sync: true, theme: 'system', sidebar: false, language: 'system', autoSave: 'off',
 }
 
 export function sameText(a: Snapshot, b: Snapshot) {
@@ -100,15 +107,20 @@ export function boundedRatio(value: number, size: number, minimum: number) {
 }
 
 export function preferencesFrom(value: Partial<Preferences> | null): Preferences {
+  const autoSave = value?.autoSave
   return {
     mode: value?.mode === 'edit' || value?.mode === 'preview' ? value.mode : defaults.mode,
     direction: value?.direction === 'down' ? 'down' : 'right',
+    editorSide: value?.editorSide === 'right' ? 'right' : defaults.editorSide,
+    editorRow: value?.editorRow === 'bottom' ? 'bottom' : defaults.editorRow,
     right: typeof value?.right === 'number' && Number.isFinite(value.right) ? boundedRatio(value.right, 1, 0.1) : defaults.right,
     down: typeof value?.down === 'number' && Number.isFinite(value.down) ? boundedRatio(value.down, 1, 0.1) : defaults.down,
     sync: value?.sync !== false,
     theme: value?.theme === 'light' || value?.theme === 'dark' ? value.theme : 'system',
     sidebar: value?.sidebar === true,
     language: value?.language === 'zh' || value?.language === 'en' ? value.language : 'system',
+    autoSave: autoSave === 'afterDelay' || autoSave === 'onFocusChange' || autoSave === 'onWindowChange'
+      ? autoSave : defaults.autoSave,
   }
 }
 

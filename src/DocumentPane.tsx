@@ -5,12 +5,12 @@ import { Editor, type EditorHandle } from './Editor'
 import { Preview, type PreviewHandle } from './Preview'
 import {
   boundedRatio, platform,
-  type Anchor, type Direction, type DocumentFile, type Heading, type Mode, type Snapshot,
+  type Anchor, type Direction, type DocumentFile, type EditorRow, type EditorSide, type Heading, type Mode, type Snapshot,
 } from './platform'
 
 type Pane = 'editor' | 'preview'
 type Anchors = Record<Pane, Anchor | null>
-type Layout = { active: boolean; mode: Mode; direction: Direction }
+type Layout = { active: boolean; mode: Mode; direction: Direction; editorSide: EditorSide; editorRow: EditorRow }
 
 interface Props {
   file: DocumentFile
@@ -18,10 +18,13 @@ interface Props {
   focused: boolean
   mode: Mode
   direction: Direction
+  editorSide: EditorSide
+  editorRow: EditorRow
   ratio: number
   sync: boolean
   language: 'en' | 'zh'
   onFocus?(): void
+  onEditorBlur?(): void
   onChange(snapshot: Snapshot): void
   onRatio(ratio: number): void
   onOutline(items: Heading[]): void
@@ -57,10 +60,10 @@ const phrase = {
 }
 
 export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function DocumentPane(props, ref) {
-  const { active, direction, file, focused, language, ratio: requestedRatio, sync } = props
+  const { active, direction, editorSide, editorRow, file, focused, language, ratio: requestedRatio, sync } = props
   const kind = file.kind ?? 'markdown'
   const requestedMode = kind === 'text' ? 'edit' : props.mode
-  const [layout, setLayout] = useState<Layout>({ active, mode: requestedMode, direction })
+  const [layout, setLayout] = useState<Layout>({ active, mode: requestedMode, direction, editorSide, editorRow })
   const [frame, setFrame] = useState({ width: 600, height: 400 })
   const [previewSnapshot, setPreviewSnapshot] = useState<Snapshot>(file)
   const [search, setSearch] = useState(false)
@@ -89,6 +92,8 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const usable = Math.max(0, (layout.direction === 'right' ? frame.width : frame.height) - 8)
   const minimum = layout.direction === 'right' ? 280 : 160
   const ratio = boundedRatio(requestedRatio, usable, minimum)
+  const editorAfterPreview = layout.direction === 'right' ? layout.editorSide === 'right' : layout.editorRow === 'bottom'
+  const dividerPosition = editorAfterPreview ? 1 - ratio : ratio
   const sourceId = `source-pane-${file.documentId}`
 
   useEffect(() => {
@@ -113,7 +118,8 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   }
 
   useLayoutEffect(() => {
-    if (layout.active === active && mode === requestedMode && layout.direction === direction) return
+    if (layout.active === active && mode === requestedMode && layout.direction === direction &&
+      layout.editorSide === editorSide && layout.editorRow === editorRow) return
     cancelAnimationFrame(scrollingFrame.current)
     const position = layout.active ? capture() : { ...anchors.current }
     const primary = position[activePane.current] ?? position.editor ?? position.preview
@@ -127,8 +133,8 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     pendingRestore.current = position
     pendingPreview.current = position.preview
     if (!active) previewRevision.current = -1
-    setLayout({ active, mode: requestedMode, direction })
-  }, [active, direction, requestedMode, layout, mode, sync])
+    setLayout({ active, mode: requestedMode, direction, editorSide, editorRow })
+  }, [active, direction, editorSide, editorRow, requestedMode, layout, mode, sync])
 
   function move(side: Pane, anchor: Anchor | null) {
     if (!anchor) return
@@ -220,7 +226,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   }
 
   function moveDivider(next: number) {
-    props.onRatio(boundedRatio(next, usable, minimum))
+    props.onRatio(boundedRatio(editorAfterPreview ? 1 - next : next, usable, minimum))
   }
 
   function dividerKey(event: KeyboardEvent<HTMLDivElement>) {
@@ -229,7 +235,10 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     if (![back, next, 'Home', 'End'].includes(event.key)) return
     event.preventDefault()
     const position = capture()
-    moveDivider(event.key === 'Home' ? 0 : event.key === 'End' ? 1 : ratio + (event.key === back ? -0.04 : 0.04))
+    let target = dividerPosition + (event.key === back ? -0.04 : 0.04)
+    if (event.key === 'Home') target = editorAfterPreview ? 1 : 0
+    else if (event.key === 'End') target = editorAfterPreview ? 0 : 1
+    moveDivider(target)
     requestAnimationFrame(() => restore(position))
   }
 
@@ -303,12 +312,15 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     documentLink.current(reference, fragment)
   }, [])
 
-  return <div ref={panes} className={`panes mode-${mode} direction-${layout.direction}`}
+  return <div ref={panes} className={`panes mode-${mode} direction-${layout.direction}${editorAfterPreview ? ' editor-after-preview' : ''}`}
     data-document-id={file.documentId} hidden={!layout.active}
-    style={{ '--split-percent': `${(ratio * 100).toFixed(3)}%` } as CSSProperties}
+    style={{ '--split-percent': `${(dividerPosition * 100).toFixed(3)}%` } as CSSProperties}
     onFocusCapture={props.onFocus} onPointerDownCapture={props.onFocus}>
     <section id={sourceId} className="pane source-pane" aria-label={kind === 'markdown' ? words.source : words.text}
       hidden={mode === 'preview'}
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) props.onEditorBlur?.()
+      }}
       onPointerDown={() => paneInput('editor')} onWheel={() => paneInput('editor')} onKeyDown={() => paneInput('editor')}
       onDragOver={kind === 'markdown' ? event => {
         if (Array.from(event.dataTransfer.types).includes('Files')) event.preventDefault()
@@ -340,7 +352,11 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
       }} onPointerMove={event => {
         if (!event.currentTarget.hasPointerCapture(event.pointerId)) return
         const bounds = panes.current?.getBoundingClientRect()
-        if (bounds && usable) moveDivider((layout.direction === 'right' ? event.clientX - bounds.left : event.clientY - bounds.top) / usable)
+        if (bounds && usable) {
+          moveDivider(layout.direction === 'right'
+            ? (event.clientX - bounds.left) / bounds.width
+            : (event.clientY - bounds.top) / bounds.height)
+        }
       }} onLostPointerCapture={() => {
         applying.current = false
         if (dragAnchors.current) restore(dragAnchors.current)

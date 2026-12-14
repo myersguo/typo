@@ -321,6 +321,13 @@ try {
 
     await selectTab('Options.json')
     await split('right')
+    const fileTabLists = await js(`
+      return [...document.querySelectorAll('.tab-group')].map(group => {
+        const label = group.querySelector('[role=tablist]')?.getAttribute('aria-label');
+        return [label, group.innerText.includes(label)];
+      });
+    `)
+    assert.deepEqual(fileTabLists, [['First pane', false], ['Second pane', false]])
     await screenshot('file-split-right.png')
     await dragBetweenPanes(
       '.tab-group[data-pane="first"] [role=tab][title$="Overview.md"]',

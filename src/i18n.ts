@@ -9,7 +9,8 @@ export function resolveLanguage(language: Language, system = navigator.language)
 const chinese = {
   Edit: '编辑', Preview: '预览', Split: '分栏',
   'Document view': '当前文档视图', 'Preview layout': '源码和预览分栏',
-  'Source & preview': '源码和预览', 'Side by side': '左右排列', Stacked: '上下排列',
+  'Source & preview': '源码和预览', 'Edit on left': '编辑在左', 'Edit on right': '编辑在右',
+  'Edit on top': '编辑在上', 'Edit on bottom': '编辑在下',
   'Sync scrolling': '同步滚动', 'Scroll linked': '同步滚动', 'Scroll independent': '独立滚动',
   'Split files': '多文件分屏', 'Split Right': '向右分屏', 'Split Down': '向下分屏',
   'Merge panes': '合并分屏', 'File panes': '文件分屏', 'Resize file panes': '调整文件分屏大小',
@@ -25,6 +26,8 @@ const chinese = {
   'Reading folder…': '正在读取文件夹…', 'This folder is empty.': '此文件夹为空。',
   'Save document': '保存文档', 'Save changes?': '保存修改吗？', 'Save a copy': '另存副本', Save: '保存',
   'Save As…': '另存为…', Find: '查找', Settings: '设置', Appearance: '外观', Language: '语言',
+  'Auto Save': '自动保存', Off: '关闭', 'After delay (1 second)': '延时保存（1 秒）',
+  'On editor focus change': '离开编辑器时保存', 'On window focus change': '切出窗口时保存',
   'Follow system': '跟随系统', Light: '浅色', Dark: '深色',
   'New File…': '新建文件…', 'New Folder…': '新建文件夹…', 'Rename…': '重命名…',
   'New File': '新建文件', 'New Folder': '新建文件夹', Rename: '重命名', Create: '创建',

@@ -62,6 +62,7 @@ pub(super) fn install(app: &AppHandle, chinese: bool) -> tauri::Result<()> {
             )?,
         ])
         .separator()
+        .text("split-left", label("Preview to the Left", "左侧预览"))
         .items(&[
             &item(
                 "split-right",
@@ -74,6 +75,7 @@ pub(super) fn install(app: &AppHandle, chinese: bool) -> tauri::Result<()> {
                 "CmdOrCtrl+Alt+3",
             )?,
         ])
+        .text("split-up", label("Preview Above", "上方预览"))
         .separator()
         .items(&[
             &item(
