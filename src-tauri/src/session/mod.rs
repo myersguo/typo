@@ -13,7 +13,8 @@ pub(crate) use drafts::{
 pub(crate) use file_changes::observe_file_changes;
 pub(crate) use resources::{import_image, load_image, open_document_link, read_image, IMAGE_TYPES};
 pub(crate) use workspace::{
-    create_entry, list_directory, open_entry, open_workspace, rename_entry, RenameResult, Workspace,
+    create_entry, list_directory, open_entry, open_workspace, path_for_copy, rename_entry,
+    CopyPathTarget, RenameResult, Workspace,
 };
 
 use crate::{

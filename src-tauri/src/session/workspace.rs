@@ -1,4 +1,6 @@
-use super::{drafts::StoredDraft, open_selected, refresh_watches, AppState, Inner, Opened};
+use super::{
+    document, drafts::StoredDraft, open_selected, refresh_watches, AppState, Inner, Opened,
+};
 use crate::{
     error::{ApiError, Result},
     storage::{
@@ -7,7 +9,7 @@ use crate::{
         WorkspaceDirectory,
     },
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -18,6 +20,22 @@ use uuid::Uuid;
 pub(crate) struct Workspace {
     id: String,
     name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum CopyPathTarget {
+    Document {
+        document_id: String,
+    },
+    WorkspaceEntry {
+        workspace_id: String,
+        relative: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +103,52 @@ fn root<'a>(inner: &'a Inner, id: &str) -> Result<&'a Path> {
         .get(id)
         .map(PathBuf::as_path)
         .ok_or_else(|| ApiError::new("permission", "请先打开文件夹。"))
+}
+
+pub(crate) fn path_for_copy(
+    state: &AppState,
+    target: CopyPathTarget,
+    relative: bool,
+) -> Result<PathBuf> {
+    let inner = state.lock()?;
+    match target {
+        CopyPathTarget::Document { document_id } => {
+            let bound = document(&inner, &document_id)?
+                .path
+                .as_ref()
+                .ok_or_else(|| ApiError::new("needsSaveAs", "请先保存文档。"))?;
+            if !relative {
+                return Ok(bound.selected.clone());
+            }
+            let path = inner
+                .workspaces
+                .values()
+                .find_map(|base| {
+                    bound
+                        .selected
+                        .strip_prefix(base)
+                        .or_else(|_| bound.target.strip_prefix(base))
+                        .ok()
+                })
+                .or_else(|| bound.selected.file_name().map(Path::new))
+                .ok_or_else(|| ApiError::new("invalid", "无法确定文件名。"))?;
+            Ok(path.to_owned())
+        }
+        CopyPathTarget::WorkspaceEntry {
+            workspace_id,
+            relative: entry,
+        } => {
+            let base = root(&inner, &workspace_id)?;
+            resolve_tree_path(base, &entry)?;
+            if relative {
+                Ok(if entry.is_empty() { "." } else { &entry }.into())
+            } else if entry.is_empty() {
+                Ok(base.to_owned())
+            } else {
+                Ok(base.join(entry))
+            }
+        }
+    }
 }
 
 pub(super) fn create_workspace_entry(

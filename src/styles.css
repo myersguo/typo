@@ -398,6 +398,7 @@ kbd { margin-left: auto; font-size: 11px; font-family: var(--source-font); paddi
 .file-tab[aria-current="true"], .file-tab.is-visible {
   background: var(--accent-wash);
 }
+.tabs-right .tab-group.is-focused .file-tab.is-active { background: var(--accent-wash); }
 .tab-content {
   flex: 1;
   display: flex;
@@ -429,7 +430,7 @@ kbd { margin-left: auto; font-size: 11px; font-family: var(--source-font); paddi
 .tab-add svg { width: 14px; height: 14px; }
 .file-tab-close:hover, .tab-add:hover { background: var(--hover); color: var(--ink); }
 .file-tab-close:focus-visible { background: var(--accent-wash); }
-.tab-context { top: auto; left: auto; position: fixed; z-index: 20; }
+.tab-context { top: auto; left: auto; position: fixed; z-index: 20; max-height: calc(100vh - 16px); overflow-y: auto; }
 .settings-trigger, .file-split-trigger { flex: 0 0 auto; }
 .settings-menu { min-width: 168px; }
 .settings-menu .settings-label, .settings-menu legend {
@@ -493,7 +494,6 @@ kbd { margin-left: auto; font-size: 11px; font-family: var(--source-font); paddi
 .file-surface-header svg { width: 13px; height: 13px; }
 .file-surface-header .icon-button { width: 23px; height: 23px; margin-inline-start: auto; }
 .file-surface.is-focused > .file-surface-header { background: var(--accent-wash); color: var(--accent-ink); }
-.group-space:not(.group-right, .group-down) > .file-surface > .file-surface-header { display: none; }
 .tab-content[draggable="true"], .file-surface-header[draggable="true"] { cursor: grab; }
 .tab-content[data-dragging="true"], .file-surface-header[data-dragging="true"] { opacity: .55; }
 .tab-group.is-drop-target, .file-surface.is-drop-target { position: relative; }

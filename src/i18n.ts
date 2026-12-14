@@ -19,6 +19,7 @@ const chinese = {
   'No file in this pane': '此窗格尚无文件', 'Open a file here': '在此窗格打开文件',
   'Close tab': '关闭标签页', 'Open tabs': '已打开的标签页', 'New tab': '新建标签页',
   'New document': '新建文档', 'Open file': '打开文件', 'Open folder': '打开文件夹',
+  'Copy Path': '复制路径', 'Copy Relative Path': '复制相对路径',
   'Open another folder': '打开其他文件夹', 'Toggle sidebar': '切换侧栏',
   'Document navigation': '文档导航', 'Navigation views': '导航视图', Files: '文件', Outline: '大纲',
   'Headings appear here as you write.': '文档标题会显示在这里。',

@@ -272,6 +272,84 @@ fn workspace_test_state(base: &Path) -> Inner {
 }
 
 #[test]
+fn document_copy_uses_selected_path_and_workspace_relative_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let workspace = base.join("project");
+    let subfolder = workspace.join("notes");
+    let sibling = base.join("project-backup");
+    fs::create_dir_all(&subfolder).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let path = subfolder.join("中文.md");
+    let outside = sibling.join("other.md");
+    fs::write(&path, "").unwrap();
+    fs::write(&outside, "").unwrap();
+    let (watches, send, _receive) = crate::watcher::channel().unwrap();
+    let state = AppState::new(
+        base.join("preferences.json"),
+        base.clone(),
+        false,
+        watches,
+        send,
+    );
+    open_workspace(&state, workspace).unwrap();
+    let copy = |opened: &Opened, relative| {
+        path_for_copy(
+            &state,
+            CopyPathTarget::Document {
+                document_id: opened.document_id.clone(),
+            },
+            relative,
+        )
+    };
+    let opened = open_selected(&state, &path).unwrap().unwrap();
+    assert_eq!(copy(&opened, false).unwrap(), path);
+    assert_eq!(copy(&opened, true).unwrap(), Path::new("notes/中文.md"));
+    let opened = open_selected(&state, &outside).unwrap().unwrap();
+    assert_eq!(copy(&opened, true).unwrap(), Path::new("other.md"));
+    let untitled = new_document(&state).unwrap();
+    assert_eq!(copy(&untitled, false).unwrap_err().code, "needsSaveAs");
+}
+
+#[test]
+fn workspace_copy_reuses_authorized_entry_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let workspace = base.join("project");
+    fs::create_dir(&workspace).unwrap();
+    let (watches, send, _receive) = crate::watcher::channel().unwrap();
+    let state = AppState::new(
+        base.join("preferences.json"),
+        base.clone(),
+        false,
+        watches,
+        send,
+    );
+    state
+        .lock()
+        .unwrap()
+        .workspaces
+        .insert("workspace".into(), workspace.clone());
+    let path = workspace.join("new notes");
+    fs::create_dir(&path).unwrap();
+    let copy = |entry: &str, relative| {
+        path_for_copy(
+            &state,
+            CopyPathTarget::WorkspaceEntry {
+                workspace_id: "workspace".into(),
+                relative: entry.into(),
+            },
+            relative,
+        )
+    };
+    assert_eq!(copy("new notes", false).unwrap(), path);
+    assert_eq!(copy("new notes", true).unwrap(), Path::new("new notes"));
+    assert_eq!(copy("", false).unwrap().as_os_str(), workspace.as_os_str());
+    assert_eq!(copy("", true).unwrap(), Path::new("."));
+    assert_eq!(copy("..", false).unwrap_err().code, "permission");
+}
+
+#[test]
 fn workspace_entries_create_and_rename_without_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let base = dir.path().canonicalize().unwrap();

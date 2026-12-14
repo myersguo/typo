@@ -1,8 +1,10 @@
 use crate::{
     codec::Snapshot,
     error::{ApiError, Result},
+    platform::copy_path_to_clipboard,
     session::{
-        self, AppState, DiscardedDraft, Draft, Opened, RenameResult, Saved, Workspace, IMAGE_TYPES,
+        self, AppState, CopyPathTarget, DiscardedDraft, Draft, Opened, RenameResult, Saved,
+        Workspace, IMAGE_TYPES,
     },
     storage::{name_for, DirectoryEntry},
 };
@@ -70,6 +72,16 @@ async fn open_entry(
     relative: String,
 ) -> Result<Option<Opened>> {
     session::open_entry(&state, workspace_id, relative)
+}
+
+#[tauri::command]
+async fn copy_path(
+    state: State<'_, AppState>,
+    target: CopyPathTarget,
+    relative: bool,
+) -> Result<()> {
+    let path = session::path_for_copy(&state, target, relative)?;
+    copy_path_to_clipboard(&path)
 }
 
 #[tauri::command]
@@ -380,6 +392,7 @@ pub(super) fn invoke_handler() -> impl Fn(Invoke<Wry>) -> bool {
         open_documents,
         new_document,
         open_entry,
+        copy_path,
         open_document_link,
         reload_document,
         close_document,

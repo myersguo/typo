@@ -25,7 +25,7 @@ export type WorkspaceAction =
   | { type: 'replace'; from: string; to: string }
   | { type: 'split'; direction: SplitDirection; id?: string; moveActive?: boolean }
   | { type: 'move'; id: string; to: GroupId }
-  | { type: 'merge' }
+  | { type: 'merge'; duplicates?: ReadonlySet<string> }
   | { type: 'resize'; ratio: number }
 
 export function groupOf(state: WorkspaceLayout, id: string): GroupId | undefined {
@@ -101,11 +101,11 @@ export function workspaceLayout(state: WorkspaceLayout, action: WorkspaceAction)
     }
     case 'merge': {
       if (!state.second) return state
+      const tabs = [...state.first.tabs, ...state.second.tabs].filter(id => !action.duplicates?.has(id))
+      const active = [activeTab(state), state.first.active, state.second.active]
+        .find(id => id !== null && tabs.includes(id)) ?? tabs[0] ?? null
       return {
-        ...state, first: {
-          tabs: [...state.first.tabs, ...state.second.tabs],
-          active: activeTab(state) ?? state.first.active ?? state.second.active,
-        }, second: null, focused: 'first',
+        ...state, first: { tabs, active }, second: null, focused: 'first',
       }
     }
     case 'resize':

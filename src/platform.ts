@@ -42,6 +42,10 @@ export interface Workspace {
   name: string
 }
 
+export type CopyPathTarget =
+  | { kind: 'document'; documentId: string }
+  | { kind: 'workspaceEntry'; workspaceId: string; relative: string }
+
 export interface Entry {
   name: string
   relative: string
@@ -130,6 +134,7 @@ export const platform = {
   openEntry: (workspaceId: string, relative: string) => invoke<DocumentFile | null>('open_entry', { workspaceId, relative }),
   openDocumentLink: (documentId: string, reference: string) =>
     invoke<DocumentFile | null>('open_document_link', { documentId, reference }),
+  copyPath: (target: CopyPathTarget, relative: boolean) => invoke<void>('copy_path', { target, relative }),
   reload: (documentId: string) => invoke<DocumentFile>('reload_document', { documentId }),
   save: (documentId: string, snapshot: Snapshot, diskVersion: string | null, as: boolean) =>
     invoke<Saved | null>(as ? 'save_document_as' : 'save_document', { documentId, snapshot, diskVersion }),

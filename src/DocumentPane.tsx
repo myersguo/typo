@@ -1,7 +1,7 @@
 import { BookOpen, FileText, X } from 'lucide-react'
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent } from 'react'
-import { Editor, type EditorHandle } from './Editor'
+import { Editor, type DocumentChange, type EditorHandle } from './Editor'
 import { Preview, type PreviewHandle } from './Preview'
 import {
   boundedRatio, platform,
@@ -14,6 +14,8 @@ type Layout = { active: boolean; mode: Mode; direction: Direction; editorSide: E
 
 interface Props {
   file: DocumentFile
+  viewId: string
+  initialChange?: DocumentChange
   active: boolean
   focused: boolean
   mode: Mode
@@ -25,7 +27,7 @@ interface Props {
   language: 'en' | 'zh'
   onFocus?(): void
   onEditorBlur?(): void
-  onChange(snapshot: Snapshot): void
+  onChange(change: DocumentChange): void
   onRatio(ratio: number): void
   onOutline(items: Heading[]): void
   onError(error: unknown): void
@@ -34,7 +36,7 @@ interface Props {
 }
 
 export interface DocumentPaneHandle {
-  getSnapshot(): Snapshot
+  applyChange(change: DocumentChange): void
   isComposing(): boolean
   afterInput(action: () => void): void
   focus(): void
@@ -43,6 +45,8 @@ export interface DocumentPaneHandle {
   navigateFragment(fragment: string): void
   insertImage(relative: string): void
 }
+
+export type { DocumentChange } from './Editor'
 
 const phrase = {
   en: {
@@ -63,9 +67,10 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const { active, direction, editorSide, editorRow, file, focused, language, ratio: requestedRatio, sync } = props
   const kind = file.kind ?? 'markdown'
   const requestedMode = kind === 'text' ? 'edit' : props.mode
+  const initialSnapshot = props.initialChange?.snapshot ?? file
   const [layout, setLayout] = useState<Layout>({ active, mode: requestedMode, direction, editorSide, editorRow })
   const [frame, setFrame] = useState({ width: 600, height: 400 })
-  const [previewSnapshot, setPreviewSnapshot] = useState<Snapshot>(file)
+  const [previewSnapshot, setPreviewSnapshot] = useState<Snapshot>(initialSnapshot)
   const [search, setSearch] = useState(false)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<{ index: number; total: number }>()
@@ -73,7 +78,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const preview = useRef<PreviewHandle>(null)
   const panes = useRef<HTMLDivElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
-  const latest = useRef<Snapshot>(file)
+  const latest = useRef<Snapshot>(initialSnapshot)
   const activePane = useRef<Pane>('editor')
   const anchors = useRef<Anchors>({ editor: null, preview: null })
   const suppressed = useRef<Record<Pane, number>>({ editor: 0, preview: 0 })
@@ -94,7 +99,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const ratio = boundedRatio(requestedRatio, usable, minimum)
   const editorAfterPreview = layout.direction === 'right' ? layout.editorSide === 'right' : layout.editorRow === 'bottom'
   const dividerPosition = editorAfterPreview ? 1 - ratio : ratio
-  const sourceId = `source-pane-${file.documentId}`
+  const sourceId = `source-pane-${props.viewId}`
 
   useEffect(() => {
     const element = panes.current
@@ -176,10 +181,14 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     move(side === 'editor' ? 'preview' : 'editor', capture()[side])
   }, [sync, layout, mode])
 
-  function changed(snapshot: Snapshot) {
+  function updateSnapshot(snapshot: Snapshot) {
     latest.current = snapshot
     if (!composition.current) setPreviewSnapshot(snapshot)
-    props.onChange(snapshot)
+  }
+
+  function changed(change: DocumentChange) {
+    updateSnapshot(change.snapshot)
+    props.onChange(change)
   }
 
   function compose(composing: boolean) {
@@ -280,7 +289,11 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   }
 
   useImperativeHandle(ref, () => ({
-    getSnapshot: () => editor.current?.getSnapshot() ?? latest.current,
+    applyChange(change) {
+      if (change.snapshot.revision <= latest.current.revision) return
+      editor.current?.applyChange(change)
+      updateSnapshot(change.snapshot)
+    },
     isComposing: () => composition.current,
     afterInput(action) {
       if (composition.current) compositionQueue.current.push(action)
@@ -334,7 +347,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
         if (image) { event.preventDefault(); props.onImportImage(image) }
       } : undefined}>
       {mode === 'split' && <div className="pane-label"><FileText /> {words.markdown}</div>}
-      <Editor ref={editor} initial={file} kind={kind} language={language} onChange={changed}
+      <Editor ref={editor} initial={initialSnapshot} initialChange={props.initialChange} kind={kind} language={language} onChange={changed}
         onScroll={() => follow('editor')} onCompositionChange={compose} />
     </section>
     {mode === 'split' && <div className="splitter" tabIndex={0} role="separator"

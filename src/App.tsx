@@ -1,17 +1,17 @@
 import { listen, TauriEvent } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import {
-  BookOpen, ChevronDown, Columns2, Ellipsis, FilePlus2, FileText, FolderOpen, FolderPlus, ImagePlus, Link2, Link2Off,
+  BookOpen, ChevronDown, Columns2, Copy, Ellipsis, FilePlus2, FileText, FolderOpen, FolderPlus, ImagePlus, Link2, Link2Off,
   ListTree, PanelBottom, PanelLeft, PanelRight, PanelTop, Pencil, Plus, Rows2, Save, Search, Settings2, SplitSquareHorizontal, X,
 } from 'lucide-react'
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import type { CSSProperties, DragEvent, FormEvent, KeyboardEvent, PointerEvent } from 'react'
 import { Directory } from './Directory'
-import { DocumentPane, type DocumentPaneHandle } from './DocumentPane'
+import { DocumentPane, type DocumentChange, type DocumentPaneHandle } from './DocumentPane'
 import { resolveLanguage, translate, type Language, type Message } from './i18n'
 import {
   AUTO_SAVE_DELAY_MS, boundedRatio, defaults, errorText, isConflict, platform, preferencesFrom, sameText,
-  type AutoSaveMode,
+  type AutoSaveMode, type CopyPathTarget,
   type Direction, type DocumentFile, type Draft, type DraftDiscard, type EditorRow, type EditorSide, type Entry, type Heading, type Mode,
   type Preferences, type RenamedDocument, type Snapshot, type Theme, type Workspace,
 } from './platform'
@@ -44,9 +44,9 @@ interface ViewSettings {
 interface DocumentSession {
   file: DocumentFile
   snapshot: Snapshot
+  lastChange?: DocumentChange
   saved: Snapshot | null
   dirty: boolean
-  view: ViewSettings
   outline: Heading[]
   timer?: number
   autoSaveTimer?: number
@@ -54,6 +54,12 @@ interface DocumentSession {
   savingAutomatically?: boolean
   external: boolean
   externalSequence: number
+}
+
+interface DocumentTab {
+  id: string
+  record: DocumentSession
+  view: ViewSettings
 }
 
 const modes = [
@@ -107,6 +113,8 @@ export function App() {
   const preferences = useRef(defaults)
   const preferencesEdited = useRef(false)
   const sessions = useRef(new Map<string, DocumentSession>())
+  const tabs = useRef(new Map<string, DocumentTab>())
+  const nextTabId = useRef(0)
   const panes = useRef(new Map<string, DocumentPaneHandle>())
   const currentWorkspace = useRef<Workspace | null>(null)
   const operations = useRef<(action: string) => void>(() => {})
@@ -132,6 +140,7 @@ export function App() {
   const renameInFlight = useRef<Promise<void> | null>(null)
   const unopenedRenames = useRef(new Map<string, RenamedDocument>())
   const [windowWidth, setWindowWidth] = useState(window.innerWidth)
+  const contextMenu = useRef<HTMLDivElement>(null)
   const modal = useRef<HTMLDialogElement>(null)
   const appRoot = useRef<HTMLElement>(null)
   const groupSpace = useRef<HTMLDivElement>(null)
@@ -145,8 +154,13 @@ export function App() {
   localeRef.current = locale
   const t = (message: Message) => translate(locale, message)
   const selected = activeTab(layout)
-  const session = selected ? sessions.current.get(selected) : undefined
+  const selectedTab = selected ? tabs.current.get(selected) : undefined
+  const session = selectedTab?.record
   const markdown = !!session && isMarkdown(session.file)
+  const contextFile = context?.kind === 'tab' ? tabs.current.get(context.id)?.record.file : undefined
+  const copyTarget: CopyPathTarget | undefined = context?.kind === 'entry'
+    ? { kind: 'workspaceEntry', workspaceId: context.workspaceId, relative: context.entry?.relative ?? '' }
+    : contextFile?.path ? { kind: 'document', documentId: contextFile.documentId } : undefined
 
   const showError = useCallback((error: unknown) => setNotice(errorText(error, localeRef.current)), [])
   const refreshDrafts = useCallback(async (isCurrent: () => boolean = () => true) => {
@@ -167,7 +181,7 @@ export function App() {
     setLayout(next)
     const leaving = activeTab(previous)
     if (leaving && leaving !== activeTab(next) && preferences.current.autoSave === 'onFocusChange') {
-      void save(sessions.current.get(leaving), false, { mode: 'onFocusChange' })
+      void save(tabs.current.get(leaving)?.record, false, { mode: 'onFocusChange' })
     }
     return next
   }
@@ -254,6 +268,14 @@ export function App() {
   }, [])
 
   useLayoutEffect(() => {
+    const bounds = contextMenu.current?.getBoundingClientRect()
+    if (!context || !bounds) return
+    const x = Math.max(8, Math.min(context.x, windowWidth - bounds.width - 8))
+    const y = Math.max(8, Math.min(context.y, window.innerHeight - bounds.height - 8))
+    if (x !== context.x || y !== context.y) setContext({ ...context, x, y })
+  }, [context, windowWidth])
+
+  useLayoutEffect(() => {
     const dialog = modal.current
     if (!dialog) return
     if ((question || entryOperation) && !dialog.open) dialog.showModal()
@@ -301,14 +323,14 @@ export function App() {
     })
   }
 
-  function makeSession(file: DocumentFile, view: ViewSettings): DocumentSession {
+  function makeSession(file: DocumentFile): DocumentSession {
     const rename = unopenedRenames.current.get(file.documentId)
     if (rename) {
       unopenedRenames.current.delete(file.documentId)
       file = { ...file, ...rename }
     }
     return {
-      file, view, snapshot: file, saved: file.restored ? null : file, dirty: !!file.restored,
+      file, snapshot: file, saved: file.restored ? null : file, dirty: !!file.restored,
       outline: [], external: false, externalSequence: 0,
     }
   }
@@ -317,12 +339,35 @@ export function App() {
     if (id) requestAnimationFrame(() => panes.current.get(id)?.focus())
   }
 
-  function showDocument(file: DocumentFile, creating = false, group?: GroupId, moveExisting = false) {
-    const existing = sessions.current.has(file.documentId)
-    if (!existing) sessions.current.set(file.documentId, makeSession(file, documentView(preferences.current, creating)))
-    dispatch({ type: 'open', id: file.documentId, group: !existing || moveExisting ? group : undefined })
+  function viewsOf(record: DocumentSession) {
+    return [...tabs.current.values()].filter(tab => tab.record === record)
+  }
+
+  function tabInGroup(record: DocumentSession, group: GroupId) {
+    return currentLayout.current[group]?.tabs.find(id => tabs.current.get(id)?.record === record)
+  }
+
+  function showTab(record: DocumentSession, group: GroupId, view: ViewSettings) {
+    const target = currentLayout.current[group] ? group : currentLayout.current.focused
+    const existing = tabInGroup(record, target)
+    if (closing.current.has(record.file.documentId)) return existing
+    const id = existing ?? String(++nextTabId.current)
+    if (!existing) tabs.current.set(id, { id, record, view })
+    dispatch({ type: 'open', id, group: target })
+    focusPane(id)
+    return id
+  }
+
+  function showDocument(file: DocumentFile, creating = false, group = currentLayout.current.focused) {
+    if (closing.current.has(file.documentId)) return
+    let record = sessions.current.get(file.documentId)
+    if (!record) {
+      record = makeSession(file)
+      sessions.current.set(file.documentId, record)
+    }
+    const id = showTab(record, group, documentView(preferences.current, creating))
     setNotice('')
-    focusPane(file.documentId)
+    return id
   }
 
   receiveOpen.current = file => showDocument(file)
@@ -340,12 +385,12 @@ export function App() {
     }
   }
 
-  async function open(action: () => Promise<DocumentFile | null>, creating = false, group?: GroupId, moveExisting = false) {
+  async function open(action: () => Promise<DocumentFile | null>, creating = false, group?: GroupId) {
     if (opening.current) return
     opening.current = true
     try {
       const file = await action()
-      if (file) showDocument(file, creating, group, moveExisting)
+      if (file) showDocument(file, creating, group)
     } catch (error) {
       showError(error)
     } finally {
@@ -354,14 +399,15 @@ export function App() {
   }
 
   async function openDocumentLink(sourceId: string, reference: string, fragment?: string) {
-    if (opening.current) return
+    const source = tabs.current.get(sourceId)
+    if (opening.current || !source) return
     opening.current = true
     try {
-      const target = await platform.openDocumentLink(sourceId, reference)
+      const target = await platform.openDocumentLink(source.record.file.documentId, reference)
       if (!target) return
-      showDocument(target, false, groupOf(currentLayout.current, sourceId))
-      if (fragment !== undefined) {
-        requestAnimationFrame(() => panes.current.get(target.documentId)?.navigateFragment(fragment))
+      const tabId = showDocument(target, false, groupOf(currentLayout.current, sourceId))
+      if (tabId && fragment !== undefined) {
+        requestAnimationFrame(() => panes.current.get(tabId)?.navigateFragment(fragment))
       }
     } catch (error) {
       showError(error)
@@ -405,10 +451,17 @@ export function App() {
     for (const record of sessions.current.values()) scheduleAutoSave(record)
   }
 
-  function change(record: DocumentSession, snapshot: Snapshot) {
+  function change(tab: DocumentTab, update: DocumentChange) {
+    const { record } = tab
+    const { snapshot } = update
+    if (tabs.current.get(tab.id) !== tab || sessions.current.get(record.file.documentId) !== record) return
     const wasDirty = record.dirty
     record.dirty = !record.saved || !sameText(record.saved, snapshot)
     record.snapshot = snapshot
+    record.lastChange = update
+    for (const sibling of viewsOf(record)) {
+      if (sibling !== tab) panes.current.get(sibling.id)?.applyChange(update)
+    }
     if (wasDirty !== record.dirty) redraw()
     scheduleDraft(record, snapshot)
     scheduleAutoSave(record)
@@ -417,9 +470,13 @@ export function App() {
     }
   }
 
+  function finishPaneInput(id: string) {
+    const pane = panes.current.get(id)
+    if (pane?.isComposing()) return new Promise<void>(resolve => pane.afterInput(resolve))
+  }
+
   async function finishInput(record: DocumentSession) {
-    const ref = panes.current.get(record.file.documentId)
-    if (ref?.isComposing()) await new Promise<void>(resolve => ref.afterInput(resolve))
+    await Promise.all(viewsOf(record).map(tab => finishPaneInput(tab.id)))
   }
 
   async function save(record: DocumentSession | undefined, as = false, automatic?: AutoSaveRequest): Promise<boolean> {
@@ -439,7 +496,7 @@ export function App() {
     if (sessions.current.get(file.documentId) !== record) return false
     if (automatic && !canAutoSave(record, automatic)) return false
     if (!as && file.path && !record.dirty && !record.external) return true
-    const snapshot = panes.current.get(file.documentId)?.getSnapshot() ?? record.snapshot
+    const snapshot = record.snapshot
     const observedExternal = record.externalSequence
     const task = (async () => {
       try {
@@ -483,13 +540,29 @@ export function App() {
     await platform.discardDraft(file.draftId ?? file.documentId, revision)
   }
 
+  function removeTab(id: string) {
+    const wasActive = activeTab(currentLayout.current) === id
+    tabs.current.delete(id)
+    const next = dispatch({ type: 'close', id })
+    if (wasActive) focusPane(activeTab(next))
+  }
+
   async function closeTab(id: string) {
-    const record = sessions.current.get(id)
-    if (!record || closing.current.has(id)) return
-    closing.current.add(id)
+    const tab = tabs.current.get(id)
+    if (!tab) return
+    const { record } = tab
+    const { documentId } = record.file
+    if (closing.current.has(documentId)) return
+    closing.current.add(documentId)
     try {
-      await finishInput(record)
+      await finishPaneInput(id)
+      if (tabs.current.get(id) !== tab || sessions.current.get(documentId) !== record) return
+      if (viewsOf(record).some(sibling => sibling !== tab)) {
+        removeTab(id)
+        return
+      }
       if (record.saving) await record.saving
+      if (tabs.current.get(id) !== tab || sessions.current.get(documentId) !== record) return
       if (record.dirty) {
         const answer = await ask('Close this tab?', 'Your latest edits are still in this tab.', [
           { id: 'cancel', label: 'Cancel' }, { id: 'discard', label: 'Discard changes' }, { id: 'save', label: 'Save', primary: true },
@@ -502,20 +575,18 @@ export function App() {
           if (record.snapshot.revision !== revision) return
         }
       }
-      if (sessions.current.get(id) !== record) return
-      const wasActive = activeTab(currentLayout.current) === id
+      if (sessions.current.get(documentId) !== record) return
       window.clearTimeout(record.timer)
       window.clearTimeout(record.autoSaveTimer)
-      sessions.current.delete(id)
-      unopenedRenames.current.delete(id)
-      const next = dispatch({ type: 'close', id })
-      await platform.close(id)
-      if (wasActive) focusPane(activeTab(next))
+      sessions.current.delete(documentId)
+      unopenedRenames.current.delete(documentId)
+      removeTab(id)
+      await platform.close(documentId)
       void refreshDrafts()
     } catch (error) {
       showError(error)
     } finally {
-      closing.current.delete(id)
+      closing.current.delete(documentId)
       if (record.autoSaveTimer === undefined) scheduleAutoSave(record)
     }
   }
@@ -557,7 +628,7 @@ export function App() {
       if (preferencesEdited.current) await platform.setPreferences(preferences.current).catch(() => {})
       if (sessions.current.size !== acknowledged.length || acknowledged.some(([record, revision]) =>
         sessions.current.get(record.file.documentId) !== record || record.snapshot.revision !== revision ||
-        record.saving || panes.current.get(record.file.documentId)?.isComposing())) return
+        record.saving || viewsOf(record).some(tab => panes.current.get(tab.id)?.isComposing()))) return
       // Only native exit discards drafts, once the last acknowledged revision is stable.
       frozen = appRoot.current
       if (frozen) frozen.inert = true
@@ -578,7 +649,7 @@ export function App() {
 
   async function reload(record: DocumentSession) {
     if (renameInFlight.current) await renameInFlight.current
-    if (record.saving) return
+    if (record.saving || closing.current.has(record.file.documentId)) return
     if (record.dirty) {
       const answer = await ask('Reload from disk?', 'Reloading discards the unsaved edits in this tab.', [
         { id: 'cancel', label: 'Cancel' }, { id: 'reload', label: 'Reload from disk', primary: true },
@@ -590,18 +661,23 @@ export function App() {
       const { documentId, draftId } = originalFile
       const revision = record.snapshot.revision
       const reloaded = await platform.reload(documentId)
+      const openedReplacement = sessions.current.get(reloaded.documentId)
       if (sessions.current.get(documentId) !== record || record.file !== originalFile ||
-        record.snapshot.revision !== revision || record.saving) {
-        await platform.close(reloaded.documentId)
+        record.snapshot.revision !== revision || record.saving || closing.current.has(documentId) ||
+        viewsOf(record).some(tab => panes.current.get(tab.id)?.isComposing()) || openedReplacement) {
+        if (!openedReplacement) await platform.close(reloaded.documentId)
         setNotice(t('The document changed while reloading. Your edits are still open.'))
         return
       }
       window.clearTimeout(record.timer)
       window.clearTimeout(record.autoSaveTimer)
+      const replacement = makeSession(reloaded)
       sessions.current.delete(documentId)
-      sessions.current.set(reloaded.documentId, makeSession(reloaded, record.view))
-      const next = dispatch({ type: 'replace', from: documentId, to: reloaded.documentId })
-      focusPane(activeTab(next))
+      sessions.current.set(reloaded.documentId, replacement)
+      for (const tab of viewsOf(record)) tabs.current.set(tab.id, { ...tab, record: replacement })
+      redraw()
+      const focused = activeTab(currentLayout.current)
+      if (focused && tabs.current.get(focused)?.record === replacement) focusPane(focused)
       await platform.discardDraft(draftId ?? documentId, revision).catch(showError)
       await platform.close(documentId)
       void refreshDrafts()
@@ -632,7 +708,7 @@ export function App() {
         group = 'second'
       } else group = group === 'first' ? 'second' : 'first'
     }
-    void open(() => platform.openEntry(target.id, relative), false, group, other)
+    void open(() => platform.openEntry(target.id, relative), false, group)
   }
 
   function beginEntry(operation: EntryOperation) {
@@ -714,7 +790,8 @@ export function App() {
     }
   }
 
-  async function insertImage(record: DocumentSession, image?: File) {
+  async function insertImage(tab: DocumentTab, image?: File) {
+    const { record } = tab
     if (!isMarkdown(record.file)) return
     if (!record.file.path) {
       const answer = await ask('Save the document first?', 'The image is stored next to its Markdown file.', [
@@ -730,7 +807,10 @@ export function App() {
       const { documentId } = record.file
       const bytes = image ? Array.from(new Uint8Array(await image.arrayBuffer())) : undefined
       const path = await platform.importImage(documentId, bytes)
-      if (path && sessions.current.get(documentId) === record) panes.current.get(documentId)?.insertImage(path)
+      await finishInput(record)
+      if (path && tabs.current.get(tab.id) === tab && sessions.current.get(documentId) === record) {
+        panes.current.get(tab.id)?.insertImage(path)
+      }
     } catch (error) { showError(error) }
   }
 
@@ -739,20 +819,20 @@ export function App() {
     if (focus) focusPane(activeTab(next))
   }
 
-  function changeView(record: DocumentSession, patch: Partial<ViewSettings>) {
+  function changeView(tab: DocumentTab, patch: Partial<ViewSettings>) {
     const apply = () => {
-      record.view = { ...record.view, ...patch }
+      tab.view = { ...tab.view, ...patch }
       changePreference(patch)
       setMenu(null)
     }
-    const pane = panes.current.get(record.file.documentId)
+    const pane = panes.current.get(tab.id)
     if (pane) pane.afterInput(apply)
     else apply()
   }
 
-  function choosePreviewLayout(record: DocumentSession, option: PreviewLayout) {
+  function choosePreviewLayout(tab: DocumentTab, option: PreviewLayout) {
     const placement = 'editorSide' in option ? { editorSide: option.editorSide } : { editorRow: option.editorRow }
-    changeView(record, { mode: 'split', direction: option.direction, ...placement })
+    changeView(tab, { mode: 'split', direction: option.direction, ...placement })
   }
 
   function splitFiles(direction: Direction, id?: string) {
@@ -779,10 +859,53 @@ export function App() {
     moveToPane(id, from, from === 'first' ? 'second' : 'first')
   }
 
+  function openInOtherPane(id: string) {
+    const tab = tabs.current.get(id)
+    const state = currentLayout.current
+    const from = groupOf(state, id)
+    if (!tab || !from) return
+    setContext(null)
+    if (!state.second) dispatch({ type: 'split', direction: state.direction, moveActive: false })
+    showTab(tab.record, from === 'first' ? 'second' : 'first', { ...tab.view })
+  }
+
+  async function mergePanes() {
+    setMenu(null)
+    const state = currentLayout.current
+    if (!state.second) return
+    const active = activeTab(state)
+    const focused = active ? tabs.current.get(active) : undefined
+    const kept = new Map<DocumentSession, string>()
+    if (focused) kept.set(focused.record, focused.id)
+    const duplicates = new Set<string>()
+    for (const id of [...state.first.tabs, ...state.second.tabs]) {
+      const tab = tabs.current.get(id)
+      if (!tab) continue
+      const previous = kept.get(tab.record)
+      if (previous && previous !== id) {
+        duplicates.add(id)
+      } else kept.set(tab.record, id)
+    }
+    const pendingInput = [...duplicates].map(finishPaneInput).filter(Boolean)
+    if (pendingInput.length) {
+      await Promise.all(pendingInput)
+      return mergePanes()
+    }
+    for (const id of duplicates) tabs.current.delete(id)
+    focusPane(activeTab(dispatch({ type: 'merge', duplicates })))
+  }
+
   function moveToPane(id: string, from: GroupId, to: GroupId) {
     const move = () => {
       const state = currentLayout.current
-      if (from === to || !state[to] || groupOf(state, id) !== from || closing.current.has(id)) return
+      const tab = tabs.current.get(id)
+      if (!tab || from === to || !state[to] || groupOf(state, id) !== from ||
+        closing.current.has(tab.record.file.documentId)) return
+      const alreadyOpen = tabInGroup(tab.record, to)
+      if (alreadyOpen) {
+        focusGroup(to, alreadyOpen, true)
+        return
+      }
       focusPane(activeTab(dispatch({ type: 'move', id, to })))
     }
     const focused = activeTab(currentLayout.current)
@@ -794,7 +917,8 @@ export function App() {
   function startTabDrag(event: DragEvent<HTMLButtonElement>, id: string) {
     const state = currentLayout.current
     const from = groupOf(state, id)
-    if (!state.second || !from || closing.current.has(id)) {
+    const tab = tabs.current.get(id)
+    if (!tab || !state.second || !from || closing.current.has(tab.record.file.documentId)) {
       event.preventDefault()
       return
     }
@@ -821,7 +945,9 @@ export function App() {
   function tabDropTarget(drag: TabDrag, target: EventTarget | null) {
     const state = currentLayout.current
     const to = paneAt(target)
-    if (to && to !== drag.from && state.second && groupOf(state, drag.id) === drag.from && !closing.current.has(drag.id)) return to
+    const tab = tabs.current.get(drag.id)
+    if (tab && to && to !== drag.from && state.second && groupOf(state, drag.id) === drag.from &&
+      !closing.current.has(tab.record.file.documentId) && !tabInGroup(tab.record, to)) return to
   }
 
   function overTabDropTarget(event: DragEvent<HTMLDivElement>) {
@@ -865,22 +991,21 @@ export function App() {
       return
     }
     const id = activeTab(currentLayout.current)
-    const active = id ? sessions.current.get(id) : undefined
+    const active = id ? tabs.current.get(id) : undefined
     if (action === 'new') void open(platform.newDocument, true)
     else if (action === 'open') void openFiles()
     else if (action === 'open-folder') void chooseFolder()
-    else if (action === 'save' || action === 'save-as') void save(active, action === 'save-as')
+    else if (action === 'save' || action === 'save-as') void save(active?.record, action === 'save-as')
     else if (action === 'close-tab' && id) void closeTab(id)
     else if (action === 'find') find()
     else if (action === 'quit') void quit()
     else if (action === 'split-files-right' || action === 'split-files-down') splitFiles(action === 'split-files-right' ? 'right' : 'down')
-    else if (action === 'merge-file-panes') {
-      focusPane(activeTab(dispatch({ type: 'merge' })))
-    } else if (action.startsWith('language-')) {
+    else if (action === 'merge-file-panes') void mergePanes()
+    else if (action.startsWith('language-')) {
       changePreference({ language: action.slice(9) as Language })
     } else if (action.startsWith('theme-')) {
       changePreference({ theme: action.slice(6) as Theme })
-    } else if (active && isMarkdown(active.file)) {
+    } else if (active && isMarkdown(active.record.file)) {
       if (action === 'edit' || action === 'preview' || action === 'split') changeView(active, { mode: action })
       else {
         const option = previewLayouts.find(item => item.id === action)
@@ -937,11 +1062,12 @@ export function App() {
 
   function contextAt(value: Context) {
     setMenu(null)
-    setContext({
-      ...value,
-      x: Math.max(8, Math.min(value.x, window.innerWidth - 214)),
-      y: Math.max(8, Math.min(value.y, window.innerHeight - 205)),
-    })
+    setContext(value)
+  }
+
+  function copyContextPath(target: CopyPathTarget, relative: boolean) {
+    setContext(null)
+    void platform.copyPath(target, relative).catch(showError)
   }
 
   function tabKeys(event: KeyboardEvent<HTMLButtonElement>, groupID: GroupId, id: string) {
@@ -986,32 +1112,33 @@ export function App() {
       <div className="view-controls">
         <div className="modes" role="group" aria-label={t('Document view')}>
           {modes.map(({ id, label, icon: Icon }) => <button key={id}
-            aria-pressed={session ? (markdown ? session.view.mode : 'edit') === id : false}
+            aria-pressed={selectedTab ? (markdown ? selectedTab.view.mode : 'edit') === id : false}
             disabled={!session || !markdown && id !== 'edit'}
-            onClick={() => session && changeView(session, { mode: id })}><Icon /><span>{t(label)}</span></button>)}
+            onClick={() => selectedTab && changeView(selectedTab, { mode: id })}><Icon /><span>{t(label)}</span></button>)}
         </div>
         <div className="popover-wrap" data-popover>
           <button className="icon-button layout-trigger" aria-label={t('Preview layout')} title={t('Preview layout')}
             aria-expanded={menu === 'preview'} disabled={!markdown} onClick={() => startMenu('preview')}><ChevronDown /></button>
-          {menu === 'preview' && session && <div className="popover" role="group" aria-label={t('Preview layout')}>
+          {menu === 'preview' && selectedTab && <div className="popover" role="group" aria-label={t('Preview layout')}>
             <span className="setting-label">{t('Source & preview')}</span>
             {previewLayouts.map(option => {
               const { id, label, icon: Icon, direction } = option
               const matchesPlacement = 'editorSide' in option
-                ? session.view.editorSide === option.editorSide
-                : session.view.editorRow === option.editorRow
-              return <button key={id} aria-pressed={session.view.mode === 'split' && session.view.direction === direction && matchesPlacement}
-                onClick={() => choosePreviewLayout(session, option)}><Icon />{t(label)}</button>
+                ? selectedTab.view.editorSide === option.editorSide
+                : selectedTab.view.editorRow === option.editorRow
+              return <button key={id} aria-pressed={selectedTab.view.mode === 'split' && selectedTab.view.direction === direction && matchesPlacement}
+                onClick={() => choosePreviewLayout(selectedTab, option)}><Icon />{t(label)}</button>
             })}
-            <button aria-pressed={session.view.sync}
-              onClick={() => changeView(session, { sync: !session.view.sync })}>{session.view.sync ? <Link2 /> : <Link2Off />}{t('Sync scrolling')}</button>
+            <button aria-pressed={selectedTab.view.sync}
+              onClick={() => changeView(selectedTab, { sync: !selectedTab.view.sync })}>{selectedTab.view.sync ? <Link2 /> : <Link2Off />}{t('Sync scrolling')}</button>
           </div>}
         </div>
       </div>
       <div className="tools">
         <button className="icon-button find-tool" aria-label={t('Find')} title={t('Find')} disabled={!session} onClick={find}><Search /></button>
         <button className="icon-button image-tool" aria-label={t('Insert local image')} title={t('Insert local image')}
-          disabled={!session || !markdown || session.view.mode === 'preview'} onClick={() => session && void insertImage(session)}><ImagePlus /></button>
+          disabled={!selectedTab || !markdown || selectedTab.view.mode === 'preview'}
+          onClick={() => selectedTab && void insertImage(selectedTab)}><ImagePlus /></button>
         <button className="icon-button" aria-label={t('Save document')} title={t('Save document')}
           disabled={!session || !!session.saving} onClick={() => void save(session)}><Save /></button>
         <div className="popover-wrap" data-popover>
@@ -1020,10 +1147,7 @@ export function App() {
           {menu === 'groups' && <div className="popover align-right" role="group" aria-label={t('File panes')}>
             <button aria-pressed={!!layout.second && layout.direction === 'right'} onClick={() => splitFiles('right')}><Columns2 />{t('Split Right')}</button>
             <button aria-pressed={!!layout.second && layout.direction === 'down'} onClick={() => splitFiles('down')}><Rows2 />{t('Split Down')}</button>
-            {layout.second && <button onClick={() => {
-              setMenu(null)
-              focusPane(activeTab(dispatch({ type: 'merge' })))
-            }}>{t('Merge panes')}</button>}
+            {layout.second && <button onClick={() => void mergePanes()}>{t('Merge panes')}</button>}
           </div>}
         </div>
         <div className="popover-wrap" data-popover>
@@ -1074,7 +1198,7 @@ export function App() {
           {sideTab === 'outline' ? (session?.outline.length
             ? <ul className="outline-list">{session.outline.map(item => <li key={item.offset}>
               <button className="tree-item" style={{ paddingInlineStart: 10 + (item.depth - 1) * 11 }} title={item.text}
-                onClick={() => panes.current.get(session.file.documentId)?.navigate(item.offset)}><span>{item.text}</span></button>
+                onClick={() => selected && panes.current.get(selected)?.navigate(item.offset)}><span>{item.text}</span></button>
             </li>)}</ul>
             : <p className="side-empty">{t(markdown ? 'Headings appear here as you write.' : 'There are no headings in this file.')}</p>)
             : workspace ? <>
@@ -1109,7 +1233,7 @@ export function App() {
                 }}>
                 <div className="group-tab-list" role="tablist" aria-label={t(layout.second ? groupId === 'first' ? 'First pane' : 'Second pane' : 'Open tabs')}>
                   {group.tabs.map(id => {
-                    const record = sessions.current.get(id)
+                    const record = tabs.current.get(id)?.record
                     if (!record) return null
                     const active = group.active === id
                     return <div key={id} className={`file-tab ${active ? 'is-active' : ''}`} onContextMenu={event => {
@@ -1166,7 +1290,8 @@ export function App() {
               </div></section>
             </div>
           })}
-          {[...sessions.current.entries()].map(([id, record]) => {
+          {[...tabs.current.values()].map(tab => {
+            const { id, record, view } = tab
             const owner = groupOf(layout, id)
             if (!owner) return null
             const visible = layout[owner]?.active === id
@@ -1175,22 +1300,28 @@ export function App() {
             return <section id={'file-' + id} key={id} role="tabpanel" aria-labelledby={'tab-' + id} hidden={!visible} data-pane={owner}
               style={{ gridColumn: layout.direction === 'down' ? 1 : pos, gridRow: layout.direction === 'down' ? pos : 1 }}
               className={`file-surface ${active ? 'is-focused' : ''} ${visible && dropPane === owner ? 'is-drop-target' : ''}`}>
-              {layout.second && <button className="file-surface-header" title={t('Switch to this pane')}
+              {layout.second && layout.direction === 'down' && <button className="file-surface-header" title={t('Switch to this pane')}
                 draggable data-dragging={draggedTab === id || undefined} onDragStart={event => startTabDrag(event, id)}
                 onClick={() => focusGroup(owner, id, true)}><FileText /><span>{record.file.name}</span></button>}
               <DocumentPane
+                key={record.file.documentId}
                 ref={handle => { if (handle) panes.current.set(id, handle); else panes.current.delete(id) }}
-                file={record.file} active={visible} focused={active} language={locale}
-                mode={record.view.mode} direction={record.view.direction} editorSide={record.view.editorSide}
-                editorRow={record.view.editorRow}
-                ratio={record.view[record.view.direction]} sync={record.view.sync}
+                file={record.file} viewId={id} initialChange={record.lastChange}
+                active={visible} focused={active} language={locale}
+                mode={view.mode} direction={view.direction} editorSide={view.editorSide}
+                editorRow={view.editorRow}
+                ratio={view[view.direction]} sync={view.sync}
                 onFocus={() => focusGroup(owner, id)}
                 onEditorBlur={() => void save(record, false, { mode: 'onFocusChange' })}
-                onChange={snapshot => change(record, snapshot)}
-                onOutline={items => { record.outline = items; if (activeTab(currentLayout.current) === id) redraw() }}
+                onChange={update => change(tab, update)}
+                onOutline={items => {
+                  record.outline = items
+                  const focusedId = activeTab(currentLayout.current)
+                  if (focusedId && tabs.current.get(focusedId)?.record === record) redraw()
+                }}
                 onOpenDocumentLink={(reference, fragment) => { void openDocumentLink(id, reference, fragment) }}
-                onRatio={ratio => changeView(record, { [record.view.direction]: ratio })}
-                onError={showError} onImportImage={image => { void insertImage(record, image) }} />
+                onRatio={ratio => changeView(tab, { [view.direction]: ratio })}
+                onError={showError} onImportImage={image => { void insertImage(tab, image) }} />
             </section>
           })}
         </div>
@@ -1211,24 +1342,24 @@ export function App() {
           </div>}
         </div>}
       </div>
-      {session && <div className="status-right">
-        {markdown && session.view.mode === 'split' && <button className="status-button" aria-pressed={session.view.sync}
-          onClick={() => changeView(session, { sync: !session.view.sync })}>
-          {session.view.sync ? <Link2 /> : <Link2Off />}<span>{t(session.view.sync ? 'Scroll linked' : 'Scroll independent')}</span>
+      {selectedTab && <div className="status-right">
+        {markdown && selectedTab.view.mode === 'split' && <button className="status-button" aria-pressed={selectedTab.view.sync}
+          onClick={() => changeView(selectedTab, { sync: !selectedTab.view.sync })}>
+          {selectedTab.view.sync ? <Link2 /> : <Link2Off />}<span>{t(selectedTab.view.sync ? 'Scroll linked' : 'Scroll independent')}</span>
         </button>}
         {!markdown && <span>{t('Plain text')}</span>}
         <span>UTF-8</span>
       </div>}
     </footer>
 
-    {context && <div className="popover tab-context" role="group" data-popover
+    {context && <div ref={contextMenu} className="popover tab-context" role="group" data-popover
       style={{ left: context.x, top: context.y }}>
       {context.kind === 'tab' ? <>
+        <button onClick={() => openInOtherPane(context.id)}><Columns2 />{t('Open in other pane')}</button>
         {layout.second ? <button onClick={() => moveToOther(context.id)}><Columns2 />{t('Move to other pane')}</button> : <>
           <button onClick={() => splitFiles('right', context.id)}><Columns2 />{t('Split Right')}</button>
           <button onClick={() => splitFiles('down', context.id)}><Rows2 />{t('Split Down')}</button>
         </>}
-        <button onClick={() => { setContext(null); void closeTab(context.id) }}><X />{t('Close tab')}</button>
       </> : <>
         {context.entry && !context.entry.directory && <>
           <button onClick={() => { setContext(null); openEntry(context.entry!.relative) }}><FileText />{t('Open file')}</button>
@@ -1246,6 +1377,11 @@ export function App() {
           <Pencil />{t('Rename…')}
         </button>}
       </>}
+      {copyTarget && <>
+        <button onClick={() => copyContextPath(copyTarget, false)}><Copy />{t('Copy Path')}</button>
+        <button onClick={() => copyContextPath(copyTarget, true)}><Copy />{t('Copy Relative Path')}</button>
+      </>}
+      {context.kind === 'tab' && <button onClick={() => { setContext(null); void closeTab(context.id) }}><X />{t('Close tab')}</button>}
     </div>}
 
     <dialog className="confirm-dialog" ref={modal} onCancel={event => {

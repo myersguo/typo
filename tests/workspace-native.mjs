@@ -2,7 +2,7 @@
 // node tests/workspace-native.mjs [path/to/typo.app]
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -14,6 +14,7 @@ const bundleId = textOutput('/usr/libexec/PlistBuddy', ['-c', 'Print CFBundleIde
 assert.match(bundleId, /\.integration$/, 'Use the isolated native-test app bundle')
 
 const workspace = await mkdtemp(join(tmpdir(), 'typo-workspace-native-'))
+const copyPathOnly = process.env.TYPO_COPY_PATH_ONLY === '1'
 const files = workspace
 const state = join(workspace, 'state')
 const config = join(state, 'config')
@@ -77,8 +78,12 @@ function js(script, ...args) {
 }
 
 async function launch(documents) {
+  const copyFixtures = copyPathOnly ? [
+    '--env', 'TYPO_TEST_CAPTURE_CLIPBOARD=1',
+    '--env', `TYPO_TEST_WORKSPACE=${files}`,
+  ] : []
   execFileSync('/usr/bin/open', ['-n', '-a', app, '--env', `TAURI_WEBDRIVER_PORT=${port}`,
-    '--env', `TYPO_TEST_STATE=${state}`, '--stderr', join(workspace, 'stderr.log'), ...documents])
+    '--env', `TYPO_TEST_STATE=${state}`, ...copyFixtures, '--stderr', join(workspace, 'stderr.log'), ...documents])
   await eventually(() => request('/status'), 'WebDriver did not start', 22000)
   pid = Number(textOutput('/usr/sbin/lsof', ['-ti', `TCP:${port}`, '-sTCP:LISTEN']))
   assert.ok(Number.isInteger(pid) && pid > 0)
@@ -117,12 +122,119 @@ async function click(label, selector = 'button') {
   `, selector, label), `Missing button: ${label}`)
 }
 
-async function selectTab(name) {
-  await click(name, '[role=tab]')
+async function selectTab(name, pane) {
+  await click(name, pane ? `.tab-group[data-pane="${pane}"] [role=tab]` : '[role=tab]')
   await eventually(() => js(`
-    return [...document.querySelectorAll('.tab-group.is-focused [role=tab][aria-selected=true]')]
+    const group = document.querySelector('.tab-group.is-focused');
+    if (arguments[1] && group?.dataset.pane !== arguments[1]) return false;
+    return [...(group?.querySelectorAll('[role=tab][aria-selected=true]') ?? [])]
       .some(node => node.querySelector('.tab-name')?.textContent === arguments[0]);
-  `, name), `Tab not selected: ${name}`)
+  `, name, pane ?? null), `Tab not selected: ${name}`)
+}
+
+async function openTabMenu(name, pane) {
+  await eventually(() => js(`
+    const scope = arguments[1] ? document.querySelector('.tab-group[data-pane="' + arguments[1] + '"]') : document;
+    const tab = [...(scope?.querySelectorAll('[role=tab]') ?? [])].find(node =>
+      node.querySelector('.tab-name')?.textContent === arguments[0]);
+    if (!tab) return false;
+    const { left, top } = tab.getBoundingClientRect();
+    tab.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: left + 8, clientY: top + 8 }));
+    return true;
+  `, name, pane ?? null), `Could not open the tab menu for ${name}`)
+}
+
+async function openTreeMenu(name) {
+  await eventually(() => js(`
+    const item = [...document.querySelectorAll('.directory .tree-item')].find(node => node.title === arguments[0]);
+    if (!item) return false;
+    item.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    return true;
+  `, name), `Could not open the file tree menu for ${name}`)
+}
+
+async function checkCopiedPath(label, expected, openMenu) {
+  const clipboard = join(state, 'clipboard.txt')
+  await rm(clipboard, { force: true })
+  await openMenu()
+  await click(label, '.tab-context button')
+  await eventually(async () => await readFile(clipboard, 'utf8') === expected,
+    `${label} did not write the expected path: ${expected}`)
+}
+
+async function checkCopyPathMenus() {
+  const folder = 'Nested folder'
+  const name = '%!PS-Adobe-路径 测试.md'
+  const nestedFile = join(files, folder, name)
+  await mkdir(join(files, folder))
+  await writeFile(nestedFile, '# Copy path fixture\n')
+  await launch([nestedFile])
+  await eventually(async () => (await tabs()).includes(name), 'The path fixture did not open')
+  const tabPath = await js('return document.querySelector("[role=tab][aria-selected=true]").title')
+  assert.equal(await realpath(tabPath), await realpath(nestedFile))
+  const tabMenu = () => openTabMenu(name)
+  await checkCopiedPath('Copy Path', tabPath, tabMenu)
+  await checkCopiedPath('Copy Relative Path', name, tabMenu)
+
+  await click('Toggle sidebar')
+  await click('Open folder', '.sidebar button')
+  await click(folder, '.directory .tree-item')
+  await checkCopiedPath('Copy Relative Path', `${folder}/${name}`, tabMenu)
+  const canonicalRoot = await realpath(files)
+  const treeMenu = () => openTreeMenu(name)
+  await checkCopiedPath('Copy Path', join(canonicalRoot, folder, name), treeMenu)
+  await checkCopiedPath('Copy Relative Path', `${folder}/${name}`, treeMenu)
+  await checkCopiedPath('Copy Path', join(canonicalRoot, folder), () => openTreeMenu(folder))
+  await checkCopiedPath('Copy Relative Path', folder, () => openTreeMenu(folder))
+  await checkCopiedPath('Copy Path', canonicalRoot, () => click('Folder actions'))
+  await checkCopiedPath('Copy Relative Path', '.', () => click('Folder actions'))
+
+  await click('New tab')
+  const untitled = await eventually(() => js(`
+    const tab = document.querySelector('.tab-group.is-focused [role=tab][aria-selected=true]');
+    return tab && tab.title.startsWith('Untitled') && tab.querySelector('.tab-name')?.textContent;
+  `), 'An untitled tab did not open')
+  await openTabMenu(untitled)
+  assert.equal(await js(`
+    return [...document.querySelectorAll('.tab-context button')].some(button =>
+      ['Copy Path', 'Copy Relative Path'].includes(button.textContent.trim()));
+  `), false, 'An untitled tab should not offer path actions')
+  console.log('Tab, file tree, and folder action menus copied the expected paths without disturbing the system clipboard')
+}
+
+function fileViews(name) {
+  return js(`
+    return [...document.querySelectorAll('.tab-group [role=tab]')]
+      .filter(tab => tab.querySelector('.tab-name')?.textContent === arguments[0])
+      .map(tab => {
+        const panel = document.getElementById(tab.getAttribute('aria-controls'));
+        return {
+          pane: tab.closest('.tab-group').dataset.pane,
+          panel: panel?.id,
+          visible: Boolean(panel && !panel.hidden),
+          dirty: Boolean(tab.querySelector('.dirty-mark')),
+          source: panel?.querySelector('.cm-content')?.textContent,
+        };
+      });
+  `, name)
+}
+
+async function openOverviewInOtherPane() {
+  await openTabMenu('Overview.md', 'first')
+  await click('Open in other pane', '.tab-context button')
+  await eventually(async () => {
+    const views = await fileViews('Overview.md')
+    return views.length === 2 && views.every(view => view.visible && view.panel) &&
+      views[0].panel !== views[1].panel
+  }, 'The same file did not appear in two independent editor views')
+}
+
+async function expectSharedEdits(markers, dirty = true) {
+  await eventually(async () => {
+    const views = await fileViews('Overview.md')
+    return views.length === 2 && views.every(view =>
+      view.dirty === dirty && markers.every(marker => view.source?.includes(marker)))
+  }, 'The two views did not share edits and dirty state')
 }
 
 async function dragBetweenPanes(from, to) {
@@ -200,8 +312,11 @@ function cocoa(keys) {
 }
 
 const selectInput = join(workspace, 'select-input')
-execFileSync('/usr/bin/swiftc', [new URL('./select-input.swift', import.meta.url).pathname, '-o', selectInput])
-const originalInput = textOutput(selectInput, [])
+let originalInput
+if (!copyPathOnly) {
+  execFileSync('/usr/bin/swiftc', [new URL('./select-input.swift', import.meta.url).pathname, '-o', selectInput])
+  originalInput = textOutput(selectInput, [])
+}
 
 function chooseFolder() {
   cocoa(`set frontmost of targetProcess to true
@@ -288,11 +403,15 @@ async function titlebar() {
 }
 
 try {
-  execFileSync(selectInput, ['com.apple.keylayout.ABC'])
-  await launch([markdown, plainText, json])
-  await eventually(async () => (await tabs()).length === 3, 'Finder did not open all three files into tabs')
-  assert.deepEqual((await tabs()).sort(), ['Notes.txt', 'Options.json', 'Overview.md'])
-  if (process.env.TYPO_TITLEBAR_ONLY) {
+  if (!copyPathOnly) {
+    execFileSync(selectInput, ['com.apple.keylayout.ABC'])
+    await launch([markdown, plainText, json])
+    await eventually(async () => (await tabs()).length === 3, 'Finder did not open all three files into tabs')
+    assert.deepEqual((await tabs()).sort(), ['Notes.txt', 'Options.json', 'Overview.md'])
+  }
+  if (copyPathOnly) {
+    await checkCopyPathMenus()
+  } else if (process.env.TYPO_TITLEBAR_ONLY) {
     await titlebar()
   } else {
     await selectTab('Overview.md')
@@ -328,6 +447,15 @@ try {
       });
     `)
     assert.deepEqual(fileTabLists, [['First pane', false], ['Second pane', false]])
+    const sideBySideHasTabsWithoutHeaders = await js(`
+      const surfaces = [...document.querySelectorAll('.group-right .file-surface[role=tabpanel]:not([hidden])')];
+      return surfaces.length === 2 && surfaces.every(surface => {
+        const tab = document.getElementById(surface.getAttribute('aria-labelledby'));
+        return tab?.matches('[role=tab][aria-selected=true]') && tab.getClientRects().length > 0 &&
+          !surface.querySelector('.file-surface-header');
+      });
+    `)
+    assert.equal(sideBySideHasTabsWithoutHeaders, true, 'Side-by-side panes should show their selected tabs without duplicate file headers')
     await screenshot('file-split-right.png')
     await dragBetweenPanes(
       '.tab-group[data-pane="first"] [role=tab][title$="Overview.md"]',
@@ -345,10 +473,7 @@ try {
     await eventually(() => selectedTabInPane('Overview.md', 'first'), 'Dragging the header did not activate its tab in the top pane')
     await eventually(() => sourceContains('unsaved-workspace-draft'), 'Dragging the header lost its unsaved edit')
 
-    await js(`
-      [...document.querySelectorAll('[role=tab]')].find(node => node.querySelector('.tab-name')?.textContent === 'Options.json')
-        .dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 135, clientY: 90 }));
-    `)
+    await openTabMenu('Options.json')
     await click('Move to other pane', '.tab-context button')
     await eventually(() => selectedTabInPane('Options.json', 'first'), 'The context menu did not move its tab to the top pane')
     await dragBetweenPanes(
@@ -370,6 +495,72 @@ try {
     assert.ok((await tabs()).includes('Overview.md'))
     await click('Save document')
     await eventually(async () => (await readFile(markdown, 'utf8')).includes('unsaved-workspace-draft'), 'Moved Markdown tab did not save correctly')
+
+    await selectTab('Options.json')
+    await split('right')
+    await selectTab('Overview.md', 'first')
+    await openOverviewInOtherPane()
+    await openOverviewInOtherPane()
+    await expectSharedEdits(['unsaved-workspace-draft'], false)
+    await selectTab('Overview.md', 'first')
+    await insert(' shared-left-edit')
+    await expectSharedEdits(['shared-left-edit'])
+    await delay(550)
+    await selectTab('Overview.md', 'second')
+    await insert(' shared-right-edit')
+    await expectSharedEdits(['shared-left-edit', 'shared-right-edit'])
+    await selectTab('Overview.md', 'first')
+    const historyKey = shiftKey => js(`
+      const editor = document.querySelector(arguments[0]);
+      editor.focus();
+      editor.dispatchEvent(new KeyboardEvent('keydown', {
+        key: arguments[1] ? 'Z' : 'z', code: 'KeyZ', keyCode: 90, which: 90,
+        metaKey: true, shiftKey: arguments[1], bubbles: true, cancelable: true,
+      }));
+    `, source, shiftKey)
+    await historyKey(false)
+    await eventually(async () => {
+      const views = await fileViews('Overview.md')
+      return views.length === 2 && views.every(view =>
+        view.source?.includes('shared-left-edit') && !view.source.includes('shared-right-edit'))
+    }, 'Undo in one pane did not undo the other pane’s edit in both views')
+    await historyKey(true)
+    await expectSharedEdits(['shared-left-edit', 'shared-right-edit'])
+    await click('Save document')
+    await eventually(async () => {
+      const saved = await readFile(markdown, 'utf8')
+      return saved.includes('shared-left-edit') && saved.includes('shared-right-edit')
+    }, 'Saving one view did not write the shared buffer')
+    await expectSharedEdits(['shared-left-edit', 'shared-right-edit'], false)
+
+    await insert(' shared-unsaved-edit')
+    await expectSharedEdits(['shared-unsaved-edit'])
+    await click('Close tab: Overview.md', '.tab-group[data-pane="second"] button')
+    await eventually(async () => {
+      const views = await fileViews('Overview.md')
+      return views.length === 1 && views[0].pane === 'first' && views[0].dirty &&
+        views[0].source?.includes('shared-unsaved-edit')
+    }, 'Closing one view discarded the unsaved shared session or did not close it')
+    assert.equal(await js('return Boolean(document.querySelector("dialog[open]"))'), false)
+    assert.ok(!(await readFile(markdown, 'utf8')).includes('shared-unsaved-edit'))
+
+    await openOverviewInOtherPane()
+    await expectSharedEdits(['shared-unsaved-edit'])
+    await click('Split files')
+    await click('Merge panes', '.popover button')
+    await eventually(async () => (await fileViews('Overview.md')).length === 1 &&
+      await sourceContains('shared-unsaved-edit'), 'Merging duplicated tabs lost the active editor or unsaved text')
+    await click('Save document')
+    await eventually(async () => (await readFile(markdown, 'utf8')).includes('shared-unsaved-edit'), 'Saving after closing and merging views lost the shared edit')
+    await openOverviewInOtherPane()
+    await writeFile(markdown, '# Shared reload from disk\n')
+    await click('Reload from disk')
+    await expectSharedEdits(['Shared reload from disk'], false)
+    await click('Split files')
+    await click('Merge panes', '.popover button')
+    await eventually(async () => (await fileViews('Overview.md')).length === 1, 'Reloaded views did not merge back to one tab')
+    console.log('Same file in both panes, shared undo, save, reload, close one view, and deduplicated merge passed')
+
     await selectTab('Notes.txt')
     cocoa('set frontmost of targetProcess to true\nkeystroke "w" using command down')
     await eventually(async () => !(await tabs()).includes('Notes.txt'), 'Native Command-W did not close the active tab')

@@ -1,10 +1,10 @@
 import { forwardRef, useImperativeHandle, useLayoutEffect, useRef } from 'react'
-import { defaultKeymap, history, historyKeymap, invertedEffects } from '@codemirror/commands'
+import { defaultKeymap, history, historyField, historyKeymap, invertedEffects } from '@codemirror/commands'
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { languages } from '@codemirror/language-data'
 import { closeSearchPanel, highlightSelectionMatches, openSearchPanel, search, searchKeymap, searchPanelOpen } from '@codemirror/search'
-import { Compartment, EditorState, MapMode, StateEffect, StateField, type Transaction } from '@codemirror/state'
+import { Annotation, Compartment, EditorState, MapMode, StateEffect, StateField, Transaction, type ChangeSet } from '@codemirror/state'
 import {
   EditorView, highlightActiveLine, keymap, lineNumbers, type ViewUpdate,
 } from '@codemirror/view'
@@ -14,12 +14,22 @@ import type { Anchor, Snapshot } from './platform'
 type Initial = Omit<Snapshot, 'revision'> & { revision?: number }
 type EditorKind = 'markdown' | 'text'
 type Language = 'en' | 'zh'
+type LineEndingState = { values: string[]; preferred: string }
+
+export interface DocumentChange {
+  snapshot: Snapshot
+  changes: ChangeSet
+  fromRevision: number
+  endings: LineEndingState
+  history: unknown
+}
 
 interface EditorProps {
   initial: Initial
+  initialChange?: DocumentChange
   kind?: EditorKind
   language?: Language
-  onChange(snapshot: Snapshot): void
+  onChange(change: DocumentChange): void
   onScroll?(): void
   onReady?(): void
   onCompositionChange?(composing: boolean): void
@@ -29,7 +39,7 @@ export type ViewAnchor = Anchor
 export type { Snapshot }
 
 export interface EditorHandle {
-  getSnapshot(): Snapshot
+  applyChange(change: DocumentChange): void
   getAnchor(): Anchor | null
   scrollToAnchor(anchor: Anchor): void
   focus(): void
@@ -38,6 +48,9 @@ export interface EditorHandle {
 }
 
 type EndingMark = { offset: number; ending: string }
+const mirrored = Annotation.define<boolean>()
+const replaceEndings = StateEffect.define<LineEndingState>()
+const mirrorHistory = new Compartment()
 
 const restoreEndings = StateEffect.define<EndingMark[]>({
   map: (marks, change) => marks.flatMap(mark => {
@@ -60,9 +73,12 @@ function preferredEnding(endings: string[]) {
   return preferred
 }
 
-const lineEndings = StateField.define<{ values: string[]; preferred: string }>({
+const lineEndings = StateField.define<LineEndingState>({
   create: () => ({ values: [], preferred: 'lf' }),
   update(previous, transaction) {
+    for (const effect of transaction.effects) {
+      if (effect.is(replaceEndings)) return effect.value
+    }
     if (!transaction.docChanged) return previous
     const changes: { first: number; last: number; count: number }[] = []
     transaction.changes.iterChanges((from, to, _newFrom, _newTo, inserted) => {
@@ -181,13 +197,15 @@ export function createEditorState(
   onUpdate?: (update: ViewUpdate) => void,
   kind: EditorKind = 'markdown',
   language: Language = 'en',
+  initialChange?: DocumentChange,
 ) {
   return EditorState.create({
     doc: initial.text,
     extensions: [
-      lineEndings.init(() => ({ values: initial.lineEndings, preferred: preferredEnding(initial.lineEndings) })),
+      lineEndings.init(() => initialChange?.endings ?? { values: initial.lineEndings, preferred: preferredEnding(initial.lineEndings) }),
       invertedEffects.of(invertEndings),
       history(),
+      mirrorHistory.of(initialChange ? historyField.init(() => initialChange.history) : []),
       lineNumbers(),
       highlightActiveLine(),
       highlightSelectionMatches(),
@@ -237,6 +255,7 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(prop
   const editor = useRef<EditorView>(null)
   const callbacks = useRef(props)
   const initial = useRef(props.initial)
+  const initialChange = useRef(props.initialChange)
   const revision = useRef(initial.current.revision ?? 0)
   const language = useRef(props.language ?? 'en')
   const kind = useRef(props.kind ?? 'markdown')
@@ -248,11 +267,16 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(prop
     const view = new EditorView({
       parent: mount.current,
       state: createEditorState(initial.current, update => {
-        if (update.docChanged) {
-          revision.current++
-          callbacks.current.onChange(editorSnapshot(update.state, initial.current.bom, revision.current))
-        }
-      }, kind.current, language.current),
+        if (!update.docChanged || update.transactions.some(tr => tr.annotation(mirrored))) return
+        const fromRevision = revision.current++
+        callbacks.current.onChange({
+          snapshot: editorSnapshot(update.state, initial.current.bom, revision.current),
+          changes: update.changes,
+          fromRevision,
+          endings: update.state.field(lineEndings),
+          history: update.state.field(historyField),
+        })
+      }, kind.current, language.current, initialChange.current),
     })
     editor.current = view
 
@@ -294,10 +318,24 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(prop
   }, [props.language, props.kind])
 
   useImperativeHandle(ref, () => ({
-    getSnapshot() {
-      const { text, bom, lineEndings } = initial.current
+    applyChange(change) {
       const view = editor.current
-      return view ? editorSnapshot(view.state, bom, revision.current) : { text, bom, lineEndings, revision: revision.current }
+      if (!view || change.snapshot.revision <= revision.current) return
+      const changes = revision.current === change.fromRevision && change.changes.length === view.state.doc.length
+        ? change.changes
+        : { from: 0, to: view.state.doc.length, insert: change.snapshot.text }
+      revision.current = change.snapshot.revision
+      const update = view.state.update({
+        changes,
+        effects: replaceEndings.of(change.endings),
+        annotations: [mirrored.of(true), Transaction.addToHistory.of(false)],
+        filter: false,
+      })
+      // The shared history already uses the new document's coordinates.
+      const historyUpdate = update.state.update({
+        effects: mirrorHistory.reconfigure(historyField.init(() => change.history)),
+      })
+      view.dispatch([update, historyUpdate])
     },
     getAnchor() {
       return editor.current ? upperVisibleAnchor(editor.current) : null
