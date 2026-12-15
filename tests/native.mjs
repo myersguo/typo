@@ -122,6 +122,16 @@ async function expectLayout(name) {
     if (Math.abs(edit.top - preview.top) >= 3) return false;
     return arguments[0] === 'Edit on left' ? edit.right <= preview.left : preview.right <= edit.left;
   `, name), `Layout ${name} did not arrange the editor and preview correctly`)
+  assert.equal(await js(`
+    const splitter = document.querySelector('.panes.mode-split .splitter');
+    const rect = splitter.getBoundingClientRect();
+    const vertical = splitter.getAttribute('aria-orientation') === 'vertical';
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    return Math.abs((vertical ? rect.width : rect.height) - 1) < 0.1 &&
+      [-2.5, 2.5].every(offset =>
+        document.elementFromPoint(x + (vertical ? offset : 0), y + (vertical ? 0 : offset)) === splitter);
+  `), true, `Layout ${name} did not keep a thin divider with a wider drag target`)
 }
 
 function editorExtent(axis) {

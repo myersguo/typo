@@ -94,7 +94,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const previousSync = useRef(sync)
   const words = phrase[language]
   const { mode } = layout
-  const usable = Math.max(0, (layout.direction === 'right' ? frame.width : frame.height) - 8)
+  const usable = Math.max(0, (layout.direction === 'right' ? frame.width : frame.height) - 1)
   const minimum = layout.direction === 'right' ? 280 : 160
   const ratio = boundedRatio(requestedRatio, usable, minimum)
   const editorAfterPreview = layout.direction === 'right' ? layout.editorSide === 'right' : layout.editorRow === 'bottom'

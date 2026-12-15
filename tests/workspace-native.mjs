@@ -297,6 +297,20 @@ async function split(direction) {
       ? Math.abs(first.y - second.y) < 3 && Math.abs(first.x - second.x) > 150
       : Math.abs(first.x - second.x) < 3 && Math.abs(first.y - second.y) > 150
   }, `File split ${direction} did not make two visible, separate surfaces`)
+  assert.equal(await js(`
+    const splitter = document.querySelector('.group-separator');
+    const rect = splitter.getBoundingClientRect();
+    const vertical = arguments[0] === 'right';
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    if (Math.abs((vertical ? rect.width : rect.height) - 1) >= 0.1) return false;
+    if (![-2.5, 2.5].every(offset =>
+      document.elementFromPoint(x + (vertical ? offset : 0), y + (vertical ? 0 : offset)) === splitter)) return false;
+    if (!vertical) return true;
+    const [leftTabs, rightTabs] = document.querySelectorAll('.tabs-right .tab-group');
+    return Math.abs(leftTabs.getBoundingClientRect().right - rect.left) < 0.5 &&
+      Math.abs(rightTabs.getBoundingClientRect().left - rect.right) < 0.5;
+  `, direction), true, `File split ${direction} did not keep its thin divider and drag target aligned`)
 }
 
 async function screenshot(name) {
