@@ -9,6 +9,7 @@ import {
   EditorView, highlightActiveLine, keymap, lineNumbers, type ViewUpdate,
 } from '@codemirror/view'
 import { tags } from '@lezer/highlight'
+import { contentSnapshot, documentContent, type DocumentContent } from './document-content'
 import type { Anchor, Snapshot } from './platform'
 
 type Initial = Omit<Snapshot, 'revision'> & { revision?: number }
@@ -17,7 +18,7 @@ type Language = 'en' | 'zh'
 type LineEndingState = { values: string[]; preferred: string }
 
 export interface DocumentChange {
-  snapshot: Snapshot
+  content: DocumentContent
   changes: ChangeSet
   fromRevision: number
   endings: LineEndingState
@@ -25,7 +26,7 @@ export interface DocumentChange {
 }
 
 interface EditorProps {
-  initial: Initial
+  initial: DocumentContent
   initialChange?: DocumentChange
   kind?: EditorKind
   language?: Language
@@ -36,7 +37,6 @@ interface EditorProps {
 }
 
 export type ViewAnchor = Anchor
-export type { Snapshot }
 
 export interface EditorHandle {
   applyChange(change: DocumentChange): void
@@ -193,16 +193,18 @@ function syntaxSettings(kind: EditorKind) {
 }
 
 export function createEditorState(
-  initial: Initial,
+  initial: Initial | DocumentContent,
   onUpdate?: (update: ViewUpdate) => void,
   kind: EditorKind = 'markdown',
   language: Language = 'en',
   initialChange?: DocumentChange,
 ) {
+  const content = initialChange?.content ??
+    ('doc' in initial ? initial : documentContent({ ...initial, revision: initial.revision ?? 0 }))
   return EditorState.create({
-    doc: initial.text,
+    doc: content.doc,
     extensions: [
-      lineEndings.init(() => initialChange?.endings ?? { values: initial.lineEndings, preferred: preferredEnding(initial.lineEndings) }),
+      lineEndings.init(() => initialChange?.endings ?? { values: content.lineEndings, preferred: preferredEnding(content.lineEndings) }),
       invertedEffects.of(invertEndings),
       history(),
       mirrorHistory.of(initialChange ? historyField.init(() => initialChange.history) : []),
@@ -221,20 +223,7 @@ export function createEditorState(
 }
 
 export function editorSnapshot(state: EditorState, bom: boolean, revision: number): Snapshot {
-  const original = state.field(lineEndings).values
-  let endings = original
-  if (original.includes('cr')) {
-    const lines = state.doc.iterLines()
-    for (let index = 0; index < original.length; index++) {
-      const line = lines.next().value
-      // A bare CR followed by LF at an empty line would decode as one CRLF.
-      if (line === '' && original[index - 1] === 'cr' && original[index] === 'lf') {
-        if (endings === original) endings = original.slice()
-        endings[index] = 'crlf'
-      }
-    }
-  }
-  return { text: state.doc.toString(), bom, lineEndings: endings, revision }
+  return contentSnapshot({ doc: state.doc, bom, lineEndings: state.field(lineEndings).values, revision })
 }
 
 function upperVisibleAnchor(view: EditorView): Anchor | null {
@@ -254,9 +243,9 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(prop
   const mount = useRef<HTMLDivElement>(null)
   const editor = useRef<EditorView>(null)
   const callbacks = useRef(props)
-  const initial = useRef(props.initial)
+  const initial = useRef(props.initialChange?.content ?? props.initial)
   const initialChange = useRef(props.initialChange)
-  const revision = useRef(initial.current.revision ?? 0)
+  const revision = useRef(initial.current.revision)
   const language = useRef(props.language ?? 'en')
   const kind = useRef(props.kind ?? 'markdown')
 
@@ -269,11 +258,12 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(prop
       state: createEditorState(initial.current, update => {
         if (!update.docChanged || update.transactions.some(tr => tr.annotation(mirrored))) return
         const fromRevision = revision.current++
+        const endings = update.state.field(lineEndings)
         callbacks.current.onChange({
-          snapshot: editorSnapshot(update.state, initial.current.bom, revision.current),
+          content: { doc: update.state.doc, bom: initial.current.bom, lineEndings: endings.values, revision: revision.current },
           changes: update.changes,
           fromRevision,
-          endings: update.state.field(lineEndings),
+          endings,
           history: update.state.field(historyField),
         })
       }, kind.current, language.current, initialChange.current),
@@ -320,11 +310,11 @@ export const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(prop
   useImperativeHandle(ref, () => ({
     applyChange(change) {
       const view = editor.current
-      if (!view || change.snapshot.revision <= revision.current) return
+      if (!view || change.content.revision <= revision.current) return
       const changes = revision.current === change.fromRevision && change.changes.length === view.state.doc.length
         ? change.changes
-        : { from: 0, to: view.state.doc.length, insert: change.snapshot.text }
-      revision.current = change.snapshot.revision
+        : { from: 0, to: view.state.doc.length, insert: change.content.doc }
+      revision.current = change.content.revision
       const update = view.state.update({
         changes,
         effects: replaceEndings.of(change.endings),

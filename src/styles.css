@@ -251,7 +251,8 @@ svg { width: 16px; height: 16px; flex: none; stroke-width: 1.65; }
   font-family: var(--paper-font); line-height: 1.13; font-weight: 700; margin: 1.29em 0 .45em;
   letter-spacing: -.025em; text-wrap: pretty;
 }
-.markdown-body > :first-child { margin-top: 0; }
+.markdown-block { display: contents; }
+.markdown-body > .markdown-block:first-child > :first-child { margin-top: 0; }
 .markdown-body h1 { font-size: clamp(32px, 4vw, 43px); }
 .markdown-body h2 { font-size: 27px; }
 .markdown-body h3 { font-size: 20px; }

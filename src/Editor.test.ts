@@ -2,8 +2,9 @@ import { redo, undo, undoDepth } from '@codemirror/commands'
 import { LanguageDescription, syntaxTree } from '@codemirror/language'
 import { languages } from '@codemirror/language-data'
 import { classHighlighter, highlightTree } from '@lezer/highlight'
-import { Transaction, type TransactionSpec } from '@codemirror/state'
-import { describe, expect, it } from 'vitest'
+import { Text, Transaction, type TransactionSpec } from '@codemirror/state'
+import { describe, expect, it, vi } from 'vitest'
+import { contentSnapshot, contentText, documentContent, sameContent } from './document-content'
 import { createEditorState, editorSnapshot } from './Editor'
 
 function session(text: string, lineEndings: string[]) {
@@ -95,6 +96,37 @@ describe('editor document snapshots', () => {
   })
 })
 
+describe('immutable document content', () => {
+  it('shares the initial text tree across editors and compares an edit without materializing text', () => {
+    const saved = documentContent({ text: '第一行\n正文😀\n', bom: true, lineEndings: ['crlf', 'lf'], revision: 4 })
+    const first = createEditorState(saved)
+    const second = createEditorState(saved)
+    expect(first.doc).toBe(saved.doc)
+    expect(second.doc).toBe(first.doc)
+
+    const edited = { ...saved, doc: first.doc.replace(0, 1, Text.of(['首'])), revision: 5 }
+    const stringify = vi.spyOn(edited.doc, 'toString')
+    expect(sameContent(saved, edited)).toBe(false)
+    expect(stringify).not.toHaveBeenCalled()
+    expect(contentText(edited)).toBe('首一行\n正文😀\n')
+    expect(contentSnapshot(edited)).toEqual({
+      text: '首一行\n正文😀\n', bom: true, lineEndings: ['crlf', 'lf'], revision: 5,
+    })
+    expect(stringify).toHaveBeenCalledTimes(1)
+    stringify.mockRestore()
+    expect(contentText(saved)).toBe('第一行\n正文😀\n')
+  })
+
+  it('compares the persisted BOM and newline bytes while leaving the raw styles intact', () => {
+    const content = documentContent({ text: 'a\n\nb', bom: true, lineEndings: ['cr', 'lf'], revision: 2 })
+    const persisted = { ...content, revision: 3, lineEndings: ['cr', 'crlf'] }
+    expect(sameContent(content, persisted)).toBe(true)
+    expect(sameContent(content, { ...persisted, bom: false })).toBe(false)
+    expect(sameContent(content, { ...persisted, lineEndings: ['lf', 'lf'] })).toBe(false)
+    expect(contentSnapshot(content).lineEndings).toEqual(['cr', 'crlf'])
+    expect(content.lineEndings).toEqual(['cr', 'lf'])
+  })
+})
 
 it('recognizes the grammar of a Markdown code fence inside the source editor', async () => {
   await LanguageDescription.matchLanguageName(languages, 'javascript')?.load()

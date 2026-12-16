@@ -1,11 +1,13 @@
 import { BookOpen, FileText, X } from 'lucide-react'
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties, FormEvent, KeyboardEvent } from 'react'
+import { contentText, type DocumentContent } from './document-content'
 import { Editor, type DocumentChange, type EditorHandle } from './Editor'
 import { Preview, type PreviewHandle } from './Preview'
+import type { PreviewDocument } from './preview-document'
 import {
   boundedRatio, platform,
-  type Anchor, type Direction, type DocumentFile, type EditorRow, type EditorSide, type Heading, type Mode, type Snapshot,
+  type Anchor, type Direction, type DocumentFile, type EditorRow, type EditorSide, type Heading, type Mode,
 } from './platform'
 
 type Pane = 'editor' | 'preview'
@@ -15,9 +17,12 @@ type Layout = { active: boolean; mode: Mode; direction: Direction; editorSide: E
 interface Props {
   file: DocumentFile
   viewId: string
+  initialContent: DocumentContent
   initialChange?: DocumentChange
+  previewDocument: PreviewDocument
   active: boolean
   focused: boolean
+  outlineActive: boolean
   mode: Mode
   direction: Direction
   editorSide: EditorSide
@@ -67,10 +72,11 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const { active, direction, editorSide, editorRow, file, focused, language, ratio: requestedRatio, sync } = props
   const kind = file.kind ?? 'markdown'
   const requestedMode = kind === 'text' ? 'edit' : props.mode
-  const initialSnapshot = props.initialChange?.snapshot ?? file
+  const { initialContent } = props
   const [layout, setLayout] = useState<Layout>({ active, mode: requestedMode, direction, editorSide, editorRow })
   const [frame, setFrame] = useState({ width: 600, height: 400 })
-  const [previewSnapshot, setPreviewSnapshot] = useState<Snapshot>(initialSnapshot)
+  const [, renderPreviewRevision] = useState(initialContent.revision)
+  const [fragmentPending, setFragmentPending] = useState(false)
   const [search, setSearch] = useState(false)
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<{ index: number; total: number }>()
@@ -78,7 +84,8 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const preview = useRef<PreviewHandle>(null)
   const panes = useRef<HTMLDivElement>(null)
   const searchInput = useRef<HTMLInputElement>(null)
-  const latest = useRef<Snapshot>(initialSnapshot)
+  const latest = useRef(initialContent)
+  const published = useRef(initialContent)
   const activePane = useRef<Pane>('editor')
   const anchors = useRef<Anchors>({ editor: null, preview: null })
   const suppressed = useRef<Record<Pane, number>>({ editor: 0, preview: 0 })
@@ -94,6 +101,13 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
   const previousSync = useRef(sync)
   const words = phrase[language]
   const { mode } = layout
+  const previewRequested = layout.active && kind === 'markdown' && (mode !== 'edit' || props.outlineActive || fragmentPending)
+  const previewContent = published.current
+  const previewSource = useMemo(() => ({
+    revision: previewContent.revision,
+    length: previewContent.doc.length,
+    getText: () => contentText(previewContent),
+  }), [previewContent])
   const usable = Math.max(0, (layout.direction === 'right' ? frame.width : frame.height) - 1)
   const minimum = layout.direction === 'right' ? 280 : 160
   const ratio = boundedRatio(requestedRatio, usable, minimum)
@@ -115,11 +129,14 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     }
   }, [])
 
+  function captureAnchor(side: Pane): Anchor | null {
+    if (side === 'editor' && mode !== 'preview') return editor.current?.getAnchor() ?? anchors.current.editor
+    if (side === 'preview' && mode !== 'edit') return preview.current?.getAnchor() ?? anchors.current.preview
+    return anchors.current[side]
+  }
+
   function capture(): Anchors {
-    return {
-      editor: mode === 'preview' ? anchors.current.editor : editor.current?.getAnchor() ?? anchors.current.editor,
-      preview: mode === 'edit' ? anchors.current.preview : preview.current?.getAnchor() ?? anchors.current.preview,
-    }
+    return { editor: captureAnchor('editor'), preview: captureAnchor('preview') }
   }
 
   useLayoutEffect(() => {
@@ -178,16 +195,21 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     previousSync.current = sync
     if (!relink || !layout.active || mode !== 'split' || previewRevision.current !== latest.current.revision) return
     const side = activePane.current
-    move(side === 'editor' ? 'preview' : 'editor', capture()[side])
+    move(side === 'editor' ? 'preview' : 'editor', captureAnchor(side))
   }, [sync, layout, mode])
 
-  function updateSnapshot(snapshot: Snapshot) {
-    latest.current = snapshot
-    if (!composition.current) setPreviewSnapshot(snapshot)
+  function publish(content: DocumentContent) {
+    published.current = content
+    if (previewRequested) renderPreviewRevision(content.revision)
+  }
+
+  function updateContent(content: DocumentContent) {
+    latest.current = content
+    if (!composition.current) publish(content)
   }
 
   function changed(change: DocumentChange) {
-    updateSnapshot(change.snapshot)
+    updateContent(change.content)
     props.onChange(change)
   }
 
@@ -195,7 +217,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     composition.current = composing
     if (!composing) requestAnimationFrame(() => {
       if (composition.current) return
-      setPreviewSnapshot(latest.current)
+      publish(latest.current)
       for (const action of compositionQueue.current.splice(0)) action()
     })
   }
@@ -205,7 +227,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     activePane.current = side
     cancelAnimationFrame(scrollingFrame.current)
     scrollingFrame.current = requestAnimationFrame(() => {
-      const anchor = capture()[side]
+      const anchor = captureAnchor(side)
       if (!anchor) return
       anchors.current[side] = anchor
       if (mode === 'split' && sync && previewRevision.current === latest.current.revision) {
@@ -224,7 +246,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
         pendingPreview.current = null
         move('preview', pending)
       } else if (mode === 'split' && sync && !applying.current) {
-        move('preview', activePane.current === 'editor' ? capture().editor : anchors.current.preview)
+        move('preview', activePane.current === 'editor' ? captureAnchor('editor') : anchors.current.preview)
       }
     })
   }
@@ -281,6 +303,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     const fragment = pendingFragment.current
     if (fragment === null || !layout.active || previewRevision.current !== latest.current.revision) return false
     pendingFragment.current = null
+    setFragmentPending(false)
     const offset = preview.current?.findHeading(fragment)
     if (offset === undefined) return false
     pendingPreview.current = null
@@ -290,9 +313,9 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
 
   useImperativeHandle(ref, () => ({
     applyChange(change) {
-      if (change.snapshot.revision <= latest.current.revision) return
+      if (change.content.revision <= latest.current.revision) return
       editor.current?.applyChange(change)
-      updateSnapshot(change.snapshot)
+      updateContent(change.content)
     },
     isComposing: () => composition.current,
     afterInput(action) {
@@ -305,7 +328,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
     navigateFragment(fragment) {
       if (kind !== 'markdown') return
       pendingFragment.current = fragment
-      navigateToPendingFragment()
+      if (!navigateToPendingFragment() && pendingFragment.current !== null) setFragmentPending(true)
     },
     insertImage(relative) {
       if (kind !== 'markdown') return
@@ -347,7 +370,7 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
         if (image) { event.preventDefault(); props.onImportImage(image) }
       } : undefined}>
       {mode === 'split' && <div className="pane-label"><FileText /> {words.markdown}</div>}
-      <Editor ref={editor} initial={initialSnapshot} initialChange={props.initialChange} kind={kind} language={language} onChange={changed}
+      <Editor ref={editor} initial={initialContent} initialChange={props.initialChange} kind={kind} language={language} onChange={changed}
         onScroll={() => follow('editor')} onCompositionChange={compose} />
     </section>
     {mode === 'split' && <div className="splitter" tabIndex={0} role="separator"
@@ -393,12 +416,13 @@ export const DocumentPane = forwardRef<DocumentPaneHandle, Props>(function Docum
         <button className="secondary" type="submit">{words.next}</button>
         <button className="icon-button" type="button" aria-label={words.closeFind} onClick={closeFind}><X /></button>
       </form>}
-      <Preview ref={preview} text={previewSnapshot.text} revision={previewSnapshot.revision}
-        documentId={file.documentId} active={mode !== 'edit'} language={language}
+      <Preview ref={preview} previewDocument={props.previewDocument} source={previewSource} viewId={props.viewId}
+        active={mode !== 'edit'} outlineActive={props.outlineActive}
+        fragmentPending={fragmentPending} language={language}
         onScroll={() => follow('preview')} onCommit={previewCommitted} onOutline={props.onOutline}
         onLayoutChange={() => {
           if (mode === 'split' && sync && !applying.current && previewRevision.current === latest.current.revision) {
-            move('preview', activePane.current === 'editor' ? capture().editor : anchors.current.preview)
+            move('preview', activePane.current === 'editor' ? captureAnchor('editor') : anchors.current.preview)
           }
         }}
         getImage={loadImage} openExternal={openLink} openDocumentLink={openDocumentLink} />

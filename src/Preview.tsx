@@ -2,17 +2,21 @@ import type { RootContent } from "mdast";
 import {
   Fragment,
   forwardRef,
+  memo,
   useCallback,
+  useDeferredValue,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
-import type { MarkdownDocument, MarkdownRequest, MarkdownResponse, OutlineItem } from "./markdown";
+import type { MarkdownDocument, OutlineItem } from "./markdown";
 import { Formula, HighlightedCode, MermaidDiagram, useDiagramTheme } from "./markdown-rendering";
+import { manualPreviewLength, type BlockContent, type PreviewDocument, type PreviewSource } from "./preview-document";
 
 export interface PreviewAnchor {
   offset: number;
@@ -28,8 +32,13 @@ export interface PreviewHandle {
   refresh(): void;
 }
 
-interface PreviewProps extends MarkdownRequest {
+interface PreviewProps {
+  previewDocument: PreviewDocument;
+  source: PreviewSource;
+  viewId: string;
   active: boolean;
+  outlineActive?: boolean;
+  fragmentPending?: boolean;
   language?: "en" | "zh";
   onScroll?: () => void;
   onOutline?: (items: OutlineItem[]) => void;
@@ -59,13 +68,12 @@ const previewPhrases = {
 
 type PreviewPhrases = typeof previewPhrases.en;
 
-const largeDocumentLength = 650_000;
 const anchorSelector = "[data-md-from]";
 
-function sourceRange(node: RootContent) {
+function sourceRange(node: RootContent, origin: number) {
   const { start, end } = node.position ?? {};
   if (start?.offset === undefined || end?.offset === undefined) return {};
-  return { "data-md-from": start.offset, "data-md-to": end.offset };
+  return { "data-md-from": start.offset - origin, "data-md-to": end.offset - origin };
 }
 
 function isRelativeImage(reference: string): boolean {
@@ -131,14 +139,20 @@ function LocalImage({ reference, alt, title, load, words }: {
   );
 }
 
-interface RenderContext extends MarkdownDocument {
-  text: string;
+interface RenderOptions {
+  definitions: MarkdownDocument["definitions"];
+  headingIds: Set<string>;
   words: PreviewPhrases;
   theme: "light" | "dark";
   getImage: PreviewProps["getImage"];
   openExternal: PreviewProps["openExternal"];
   openDocumentLink: PreviewProps["openDocumentLink"];
-  jumpTo: (offset: number) => void;
+  jumpToHeading: (fragment: string) => void;
+}
+
+interface RenderContext extends RenderOptions {
+  text: string;
+  origin: number;
 }
 
 type LinkDestination =
@@ -164,11 +178,10 @@ function renderLink(href: string, title: string | null | undefined, content: Rea
   const destination = linkDestination(href);
   if (destination?.kind === "heading") {
     const { fragment } = destination;
-    const offset = fragment ? context.headings.get(fragment) : 0;
-    if (offset !== undefined) {
+    if (!fragment || context.headingIds.has(fragment)) {
       return <a href={href} title={title ?? undefined} onClick={(event) => {
         event.preventDefault();
-        context.jumpTo(offset);
+        context.jumpToHeading(fragment);
       }}>{content}</a>;
     }
   }
@@ -196,13 +209,13 @@ function renderNodes(nodes: RootContent[], context: RenderContext, inline = fals
 }
 
 function renderNode(node: RootContent, context: RenderContext, inline: boolean): ReactNode {
-  const range = sourceRange(node);
+  const range = sourceRange(node, context.origin);
   const children = (nodes: RootContent[]) => renderNodes(nodes, context, true);
   switch (node.type) {
     case "paragraph": {
       const [item] = node.children;
-      if (node.children.length === 1 && item.type === "inlineMath" &&
-        context.text.slice(item.position?.start.offset, item.position?.end.offset).startsWith("$$")) {
+      if (node.children.length === 1 && item.type === "inlineMath" && item.position?.start.offset !== undefined &&
+        context.text.startsWith("$$", item.position.start.offset - context.origin)) {
         return <div {...range} className="markdown-math-display">
           <Formula value={item.value} display errorLabel={context.words.formulaError} />
         </div>;
@@ -283,131 +296,9 @@ function renderNode(node: RootContent, context: RenderContext, inline: boolean):
   }
 }
 
-interface ParsedSnapshot {
-  request: MarkdownRequest;
-  result: MarkdownDocument;
-}
-
-interface ParseController {
-  request(snapshot: MarkdownRequest, options: { enabled: boolean; immediate: boolean; force?: boolean }): void;
-}
-
-function useMarkdownSnapshot(request: MarkdownRequest, active: boolean) {
-  const controller = useRef<ParseController>(null);
-  const latest = useRef(request);
-  const wasActive = useRef(false);
-  latest.current = request;
-  const [parsed, setParsed] = useState<ParsedSnapshot>();
-  const [failure, setFailure] = useState<{ documentId: string; revision: number }>();
-  const manual = request.text.length > largeDocumentLength;
-
-  useEffect(() => {
-    let live = true;
-    let worker: Worker | undefined;
-    let pending: MarkdownRequest | undefined;
-    let running: MarkdownRequest | undefined;
-    let wanted: MarkdownRequest | undefined;
-    let complete: MarkdownRequest | undefined;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let burstStarted: number | undefined;
-
-    function isSame(a: MarkdownRequest | undefined, b: MarkdownRequest | undefined) {
-      return !!a && !!b && a.documentId === b.documentId && a.revision === b.revision;
-    }
-
-    function deliver(response: MarkdownResponse) {
-      const sent = running;
-      running = undefined;
-      if (!live || !sent) return;
-      if (isSame(sent, wanted) && isSame(sent, latest.current) &&
-        sent.documentId === response.documentId && sent.revision === response.revision) {
-        if ("result" in response) {
-          complete = sent;
-          setParsed({ request: sent, result: response.result });
-          setFailure(undefined);
-        } else {
-          setFailure(sent);
-        }
-      }
-      if (pending && !timer) dispatch();
-    }
-
-    async function parseInWindow(snapshot: MarkdownRequest) {
-      const { documentId, revision, text } = snapshot;
-      try {
-        const { parseMarkdown } = await import("./markdown");
-        if (live) deliver({ documentId, revision, result: parseMarkdown(text) });
-      } catch {
-        if (live) deliver({ documentId, revision, error: "Preview unavailable" });
-      }
-    }
-
-    function dispatch() {
-      if (running || !pending) return;
-      running = pending;
-      pending = undefined;
-      burstStarted = undefined;
-      if (worker) worker.postMessage(running);
-      else void parseInWindow(running);
-    }
-
-    try {
-      worker = new Worker(new URL("./markdown.worker.ts", import.meta.url), { type: "module" });
-      worker.onmessage = ({ data }: MessageEvent<MarkdownResponse>) => deliver(data);
-      worker.onerror = (event) => {
-        event.preventDefault();
-        worker?.terminate();
-        worker = undefined;
-        if (running) void parseInWindow(running);
-      };
-    } catch {
-      // Some browser test environments do not support workers.
-    }
-
-    controller.current = {
-      request(snapshot, { enabled, immediate, force }) {
-        if (timer) clearTimeout(timer);
-        timer = undefined;
-        wanted = snapshot;
-        if (!enabled || (!force && (isSame(snapshot, running) || isSame(snapshot, complete)))) {
-          pending = undefined;
-          burstStarted = undefined;
-          return;
-        }
-        pending = snapshot;
-        if (immediate) {
-          dispatch();
-        } else {
-          const now = performance.now();
-          burstStarted ??= now;
-          timer = setTimeout(() => {
-            timer = undefined;
-            dispatch();
-          }, Math.max(0, Math.min(40, burstStarted + 120 - now)));
-        }
-      },
-    };
-
-    return () => {
-      live = false;
-      if (timer) clearTimeout(timer);
-      worker?.terminate();
-      controller.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    controller.current?.request(request, { enabled: !manual, immediate: active && (!wasActive.current || !parsed) });
-    wasActive.current = active;
-  }, [request.documentId, request.revision, request.text, active, manual]);
-
-  return {
-    parsed: parsed?.request.documentId === request.documentId ? parsed : undefined,
-    failed: failure?.documentId === request.documentId && failure.revision === request.revision,
-    manual,
-    refresh() { controller.current?.request(request, { enabled: true, immediate: true, force: true }); },
-  };
-}
+const MarkdownBlock = memo(function MarkdownBlock({ block, options }: { block: BlockContent; options: RenderOptions }) {
+  return renderNode(block.node, { ...options, text: block.text, origin: block.from }, false);
+});
 
 interface PreviewBlock {
   from: number;
@@ -445,16 +336,27 @@ function clamp(value: number, minimum: number, maximum: number) {
 }
 
 function measurePreview(pane: HTMLElement, body: HTMLElement, text: string, starts: number[]): PreviewGeometry {
-  const origin = pane.getBoundingClientRect().top - pane.scrollTop;
-  const blocks = Array.from(body.querySelectorAll<HTMLElement>(anchorSelector), (element) => {
-    const rect = element.getBoundingClientRect();
-    return {
-      from: Number(element.dataset.mdFrom),
-      to: Number(element.dataset.mdTo),
-      top: rect.top - origin,
-      bottom: rect.bottom - origin,
-    };
-  }).filter(({ top, bottom }) => bottom > top);
+  let origin: number | undefined;
+  const blocks = Array.from(body.children).flatMap(block => {
+    const source = Number((block as HTMLElement).dataset.mdOrigin);
+    return Array.from(block.querySelectorAll<HTMLElement>(anchorSelector), element => {
+      let position: { top: number; bottom: number } | undefined;
+      function bounds() {
+        if (!position) {
+          origin ??= pane.getBoundingClientRect().top - pane.scrollTop;
+          const rect = element.getBoundingClientRect();
+          position = { top: rect.top - origin, bottom: rect.bottom - origin };
+        }
+        return position;
+      }
+      return {
+        from: source + Number(element.dataset.mdFrom),
+        to: source + Number(element.dataset.mdTo),
+        get top() { return bounds().top; },
+        get bottom() { return bounds().bottom; },
+      };
+    });
+  });
   return { blocks, starts, textLength: text.length };
 }
 
@@ -468,7 +370,7 @@ export function anchorAt(geometry: PreviewGeometry, top: number, scrollEnd: numb
   const ordinate = Math.min(top, block.bottom);
   const source = next && top > block.bottom && top - block.bottom > next.top - top
     ? next.from
-    : block.from + (block.to - block.from) * clamp((ordinate - block.top) / (block.bottom - block.top), 0, 1);
+    : block.from + (block.to - block.from) * clamp((ordinate - block.top) / Math.max(1, block.bottom - block.top), 0, 1);
   const line = floorIndex(starts, source, (offset) => offset);
   const offset = starts[line];
   const end = starts[line + 1] ?? textLength;
@@ -544,26 +446,52 @@ interface SearchState {
   selected?: Range;
 }
 
+const lineIndexes = new WeakMap<{ text: string }, number[]>();
+
 export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(props, ref) {
-  const { documentId, revision, text, active, getImage, openExternal, openDocumentLink } = props;
+  const { previewDocument, source, viewId, active, outlineActive = false, fragmentPending = false,
+    getImage, openExternal, openDocumentLink } = props;
+  const { revision } = source;
   const words = previewPhrases[props.language ?? "en"];
   const theme = useDiagramTheme();
-  const { parsed, failed, manual, refresh } = useMarkdownSnapshot({ documentId, revision, text }, active);
+  const state = useSyncExternalStore(previewDocument.subscribe, previewDocument.getState);
+  const deferred = useDeferredValue(state.parsed);
+  const displayed = useRef<typeof deferred>(undefined);
+  // A sibling can get a preview result while this editor is still composing.
+  const parsed = deferred && deferred.request.revision <= revision ? deferred : displayed.current;
+  const manual = source.length > manualPreviewLength;
+  const failed = state.failedRevision === revision;
+  const wasActive = useRef(false);
+  const requested = !manual && (active || outlineActive) || fragmentPending;
+  const refresh = () => previewDocument.request(viewId, source, true, true);
+  useEffect(() => {
+    previewDocument.request(viewId, requested ? source : undefined, fragmentPending || active && !wasActive.current);
+    wasActive.current = active;
+  }, [previewDocument, viewId, source, requested, active, fragmentPending]);
+  useEffect(() => () => previewDocument.request(viewId, undefined), [previewDocument, viewId]);
   const pane = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLElement>(null);
   const callbacks = useRef(props);
   const layout = useRef<PreviewGeometry | null>(null);
+  const scrollAnchor = useRef<{ top: number; anchor: PreviewAnchor } | null>(null);
   const search = useRef<SearchState | null>(null);
   const programmaticTop = useRef<number | null>(null);
   const scrollSequence = useRef(0);
-  const starts = useMemo(() => lineStarts(parsed?.request.text ?? ""), [parsed]);
   callbacks.current = props;
 
   const getGeometry = useCallback(() => {
     if (!active || !pane.current || !body.current || !parsed) return null;
-    layout.current ??= measurePreview(pane.current, body.current, parsed.request.text, starts);
+    if (!layout.current) {
+      const { request } = parsed;
+      let starts = lineIndexes.get(request);
+      if (!starts) {
+        starts = lineStarts(request.text);
+        lineIndexes.set(request, starts);
+      }
+      layout.current = measurePreview(pane.current, body.current, request.text, starts);
+    }
     return layout.current;
-  }, [active, parsed, starts]);
+  }, [active, parsed]);
 
   const moveTo = useCallback((top: number, notify: boolean) => {
     const scroller = pane.current;
@@ -578,36 +506,53 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
     const geometry = getGeometry();
     if (!scroller || !geometry) return;
     moveTo(topFor(geometry, anchor, scroller.scrollHeight - scroller.clientHeight), notify);
+    scrollAnchor.current = { top: scroller.scrollTop, anchor };
   }, [getGeometry, moveTo]);
 
   const jumpTo = useCallback((offset: number) => {
     scrollToAnchor({ offset, fraction: 0 }, true);
   }, [scrollToAnchor]);
+  const headingNavigation = useRef({ headings: parsed?.result.headings, jumpTo });
+  useLayoutEffect(() => {
+    headingNavigation.current = { headings: parsed?.result.headings, jumpTo };
+  }, [parsed, jumpTo]);
+  const jumpToHeading = useCallback((fragment: string) => {
+    const { headings, jumpTo: go } = headingNavigation.current;
+    const offset = fragment ? headings?.get(fragment) : 0;
+    if (offset !== undefined) go(offset);
+  }, []);
+
+  const references = parsed?.references;
+  const options = useMemo<RenderOptions | undefined>(() => references && ({
+    ...references, getImage, openExternal, openDocumentLink, jumpToHeading, words, theme,
+  }), [references, getImage, openExternal, openDocumentLink, jumpToHeading, words, theme]);
 
   const rendered = useMemo(() => {
-    if (!parsed) return null;
-    return renderNodes(parsed.result.tree.children, {
-      ...parsed.result, text: parsed.request.text, getImage, openExternal, openDocumentLink, jumpTo, words, theme,
-    });
-  }, [parsed, getImage, openExternal, openDocumentLink, jumpTo, words, theme]);
+    if (!active || !parsed || !options) return null;
+    return parsed.blocks.map(block => <div key={block.key} className="markdown-block" data-md-origin={block.from}>
+      <MarkdownBlock block={block.content} options={options} />
+    </div>);
+  }, [active, parsed, options]);
 
   useLayoutEffect(() => {
+    displayed.current = parsed;
     layout.current = null;
+    scrollAnchor.current = null;
     search.current = null;
     if (!parsed) return;
-    callbacks.current.onOutline?.(parsed.result.outline);
+    if (outlineActive) callbacks.current.onOutline?.(parsed.result.outline);
     callbacks.current.onCommit?.(parsed.request.revision);
-  }, [parsed]);
+  }, [parsed, active, outlineActive]);
 
   useLayoutEffect(() => {
     if (!active || !pane.current || !body.current || typeof ResizeObserver !== "function") return;
     const scroller = pane.current;
     let frame = 0;
     const observer = new ResizeObserver(() => {
-      const priorLayout = layout.current;
       const priorTop = scroller.scrollTop;
       const priorSequence = scrollSequence.current;
-      const priorAnchor = priorLayout && anchorAt(priorLayout, priorTop, Number.POSITIVE_INFINITY);
+      const saved = scrollAnchor.current;
+      const priorAnchor = saved && Math.abs(priorTop - saved.top) < 1 ? saved.anchor : null;
       layout.current = null;
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
@@ -630,7 +575,11 @@ export const Preview = forwardRef<PreviewHandle, PreviewProps>(function Preview(
     getAnchor() {
       const scroller = pane.current;
       const geometry = getGeometry();
-      return scroller && geometry ? anchorAt(geometry, scroller.scrollTop, scroller.scrollHeight - scroller.clientHeight) : null;
+      if (!scroller || !geometry) return null;
+      const top = scroller.scrollTop;
+      const anchor = anchorAt(geometry, top, scroller.scrollHeight - scroller.clientHeight);
+      scrollAnchor.current = { top, anchor };
+      return anchor;
     },
     scrollToAnchor,
     findHeading(fragment) {

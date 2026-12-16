@@ -99,12 +99,6 @@ export const defaults: Preferences = {
   sync: true, theme: 'system', sidebar: false, language: 'system', autoSave: 'off',
 }
 
-export function sameText(a: Snapshot, b: Snapshot) {
-  return a.text === b.text && a.bom === b.bom &&
-    a.lineEndings.length === b.lineEndings.length &&
-    a.lineEndings.every((ending, index) => ending === b.lineEndings[index])
-}
-
 export function boundedRatio(value: number, size: number, minimum: number) {
   const limit = Math.min(0.5, minimum / Math.max(1, size))
   return Math.max(limit, Math.min(1 - limit, value))

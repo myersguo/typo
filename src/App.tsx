@@ -7,13 +7,15 @@ import {
 import { useCallback, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import type { CSSProperties, DragEvent, FormEvent, KeyboardEvent, PointerEvent } from 'react'
 import { Directory } from './Directory'
+import { PreviewDocument } from './preview-document'
+import { contentSnapshot, documentContent, sameContent, type DocumentContent } from './document-content'
 import { DocumentPane, type DocumentChange, type DocumentPaneHandle } from './DocumentPane'
 import { resolveLanguage, translate, type Language, type Message } from './i18n'
 import {
-  AUTO_SAVE_DELAY_MS, boundedRatio, defaults, errorText, isConflict, platform, preferencesFrom, sameText,
+  AUTO_SAVE_DELAY_MS, boundedRatio, defaults, errorText, isConflict, platform, preferencesFrom,
   type AutoSaveMode, type CopyPathTarget,
   type Direction, type DocumentFile, type Draft, type DraftDiscard, type EditorRow, type EditorSide, type Entry, type Heading, type Mode,
-  type Preferences, type RenamedDocument, type Snapshot, type Theme, type Workspace,
+  type Preferences, type RenamedDocument, type Theme, type Workspace,
 } from './platform'
 import { activeTab, groupOf, initialLayout, workspaceLayout, type GroupId, type WorkspaceAction } from './workspace'
 
@@ -43,9 +45,10 @@ interface ViewSettings {
 
 interface DocumentSession {
   file: DocumentFile
-  snapshot: Snapshot
+  previewDocument: PreviewDocument
+  content: DocumentContent
   lastChange?: DocumentChange
-  saved: Snapshot | null
+  saved: DocumentContent | null
   dirty: boolean
   outline: Heading[]
   timer?: number
@@ -329,8 +332,10 @@ export function App() {
       unopenedRenames.current.delete(file.documentId)
       file = { ...file, ...rename }
     }
+    const content = documentContent(file)
     return {
-      file, snapshot: file, saved: file.restored ? null : file, dirty: !!file.restored,
+      file, content, previewDocument: new PreviewDocument(file.documentId),
+      saved: file.restored ? null : content, dirty: !!file.restored,
       outline: [], external: false, externalSequence: 0,
     }
   }
@@ -416,14 +421,16 @@ export function App() {
     }
   }
 
-  function scheduleDraft(record: DocumentSession, snapshot: Snapshot) {
+  function scheduleDraft(record: DocumentSession) {
     window.clearTimeout(record.timer)
     record.timer = undefined
     if (!record.dirty) return
+    const { content } = record
     record.timer = window.setTimeout(() => {
+      record.timer = undefined
       const { file } = record
-      if (sessions.current.get(file.documentId) !== record || !record.dirty) return
-      void platform.writeDraft(file.documentId, snapshot, file.diskVersion).catch(showError)
+      if (sessions.current.get(file.documentId) !== record || !record.dirty || record.content !== content) return
+      void platform.writeDraft(file.documentId, contentSnapshot(content), file.diskVersion).catch(showError)
     }, 2000)
   }
 
@@ -431,13 +438,13 @@ export function App() {
     const { documentId, path } = record.file
     return preferences.current.autoSave === request.mode && !!path && record.dirty && !record.external &&
       !quitting.current && !closing.current.has(documentId) && sessions.current.get(documentId) === record &&
-      (request.mode !== 'afterDelay' || request.revision === record.snapshot.revision)
+      (request.mode !== 'afterDelay' || request.revision === record.content.revision)
   }
 
   function scheduleAutoSave(record: DocumentSession) {
     window.clearTimeout(record.autoSaveTimer)
     record.autoSaveTimer = undefined
-    const request = { mode: 'afterDelay', revision: record.snapshot.revision } as const
+    const request = { mode: 'afterDelay', revision: record.content.revision } as const
     if (!canAutoSave(record, request)) return
     record.autoSaveTimer = window.setTimeout(() => {
       record.autoSaveTimer = undefined
@@ -453,20 +460,20 @@ export function App() {
 
   function change(tab: DocumentTab, update: DocumentChange) {
     const { record } = tab
-    const { snapshot } = update
+    const { content } = update
     if (tabs.current.get(tab.id) !== tab || sessions.current.get(record.file.documentId) !== record) return
     const wasDirty = record.dirty
-    record.dirty = !record.saved || !sameText(record.saved, snapshot)
-    record.snapshot = snapshot
+    record.dirty = !record.saved || !sameContent(record.saved, content)
+    record.content = content
     record.lastChange = update
     for (const sibling of viewsOf(record)) {
       if (sibling !== tab) panes.current.get(sibling.id)?.applyChange(update)
     }
     if (wasDirty !== record.dirty) redraw()
-    scheduleDraft(record, snapshot)
+    scheduleDraft(record)
     scheduleAutoSave(record)
     if (wasDirty && !record.dirty && !record.saving) {
-      void platform.discardDraft(record.file.draftId ?? record.file.documentId, snapshot.revision).catch(showError)
+      void platform.discardDraft(record.file.draftId ?? record.file.documentId, content.revision).catch(showError)
     }
   }
 
@@ -496,21 +503,21 @@ export function App() {
     if (sessions.current.get(file.documentId) !== record) return false
     if (automatic && !canAutoSave(record, automatic)) return false
     if (!as && file.path && !record.dirty && !record.external) return true
-    const snapshot = record.snapshot
+    const content = record.content
     const observedExternal = record.externalSequence
     const task = (async () => {
       try {
-        const result = await platform.save(file.documentId, snapshot, file.diskVersion, as || !file.path)
+        const result = await platform.save(file.documentId, contentSnapshot(content), file.diskVersion, as || !file.path)
         if (!result) return false
         record.file = {
           ...file, name: result.name, path: result.path, diskVersion: result.diskVersion, restored: false,
           kind: result.kind ?? (/\.(?:md|markdown)$/i.test(result.name) ? 'markdown' : 'text'),
         }
-        record.saved = snapshot
-        record.dirty = !sameText(snapshot, record.snapshot)
+        record.saved = content
+        record.dirty = !sameContent(content, record.content)
         if (record.externalSequence === observedExternal) record.external = false
         if (!automatic) setNotice('')
-        scheduleDraft(record, record.snapshot)
+        scheduleDraft(record)
         if (!record.dirty || record.autoSaveTimer === undefined) scheduleAutoSave(record)
         void refreshDrafts()
         return true
@@ -534,9 +541,9 @@ export function App() {
     return task
   }
 
-  async function discard(record: DocumentSession, revision = record.snapshot.revision) {
+  async function discard(record: DocumentSession, revision = record.content.revision) {
     const { file } = record
-    if (record.snapshot.revision === revision) window.clearTimeout(record.timer)
+    if (record.content.revision === revision) window.clearTimeout(record.timer)
     await platform.discardDraft(file.draftId ?? file.documentId, revision)
   }
 
@@ -570,9 +577,9 @@ export function App() {
         if (answer === 'cancel') return
         if (answer === 'save' && (!await save(record) || record.dirty)) return
         if (answer === 'discard') {
-          const revision = record.snapshot.revision
+          const revision = record.content.revision
           await discard(record, revision)
-          if (record.snapshot.revision !== revision) return
+          if (record.content.revision !== revision) return
         }
       }
       if (sessions.current.get(documentId) !== record) return
@@ -604,7 +611,7 @@ export function App() {
         if (record.saving) await record.saving
       }
       const modified = records.filter(record => record.dirty)
-      let acknowledged = records.map(record => [record, record.snapshot.revision] as const)
+      let acknowledged = records.map(record => [record, record.content.revision] as const)
       let draftsToDiscard: DraftDiscard[] = []
       if (modified.length) {
         const answer = await ask(
@@ -618,7 +625,7 @@ export function App() {
             if (!await save(record) || record.dirty) return
           }
           if ([...sessions.current.values()].some(record => record.dirty)) return
-          acknowledged = records.map(record => [record, record.snapshot.revision] as const)
+          acknowledged = records.map(record => [record, record.content.revision] as const)
         } else {
           draftsToDiscard = acknowledged.flatMap(([record, revision]) => modified.includes(record)
             ? [{ draftId: record.file.draftId ?? record.file.documentId, revision }]
@@ -627,7 +634,7 @@ export function App() {
       }
       if (preferencesEdited.current) await platform.setPreferences(preferences.current).catch(() => {})
       if (sessions.current.size !== acknowledged.length || acknowledged.some(([record, revision]) =>
-        sessions.current.get(record.file.documentId) !== record || record.snapshot.revision !== revision ||
+        sessions.current.get(record.file.documentId) !== record || record.content.revision !== revision ||
         record.saving || viewsOf(record).some(tab => panes.current.get(tab.id)?.isComposing()))) return
       // Only native exit discards drafts, once the last acknowledged revision is stable.
       frozen = appRoot.current
@@ -659,11 +666,11 @@ export function App() {
     try {
       const originalFile = record.file
       const { documentId, draftId } = originalFile
-      const revision = record.snapshot.revision
+      const revision = record.content.revision
       const reloaded = await platform.reload(documentId)
       const openedReplacement = sessions.current.get(reloaded.documentId)
       if (sessions.current.get(documentId) !== record || record.file !== originalFile ||
-        record.snapshot.revision !== revision || record.saving || closing.current.has(documentId) ||
+        record.content.revision !== revision || record.saving || closing.current.has(documentId) ||
         viewsOf(record).some(tab => panes.current.get(tab.id)?.isComposing()) || openedReplacement) {
         if (!openedReplacement) await platform.close(reloaded.documentId)
         setNotice(t('The document changed while reloading. Your edits are still open.'))
@@ -739,7 +746,7 @@ export function App() {
           continue
         }
         record.file = { ...record.file, ...document }
-        if (result.draftWarning && record.dirty) scheduleDraft(record, record.snapshot)
+        if (result.draftWarning && record.dirty) scheduleDraft(record)
       }
       if (result.draftWarning) setNotice(t('Renamed. A recovery draft may still show the previous name.'))
       redraw()
@@ -1306,8 +1313,9 @@ export function App() {
               <DocumentPane
                 key={record.file.documentId}
                 ref={handle => { if (handle) panes.current.set(id, handle); else panes.current.delete(id) }}
-                file={record.file} viewId={id} initialChange={record.lastChange}
-                active={visible} focused={active} language={locale}
+                file={record.file} viewId={id} initialContent={record.content} initialChange={record.lastChange}
+                previewDocument={record.previewDocument}
+                active={visible} focused={active} outlineActive={active && prefs.sidebar && sideTab === 'outline'} language={locale}
                 mode={view.mode} direction={view.direction} editorSide={view.editorSide}
                 editorRow={view.editorRow}
                 ratio={view[view.direction]} sync={view.sync}

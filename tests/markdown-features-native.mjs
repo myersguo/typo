@@ -180,8 +180,12 @@ function tabPanel(name, path) {
   `, name, path)
 }
 
-function draftFor(panelId) {
-  return readFile(join(state, 'data', 'drafts', `${panelId.replace(/^file-/, '')}.json`), 'utf8').then(JSON.parse)
+async function draftFor(panelId) {
+  const documentId = await js(`
+    return document.getElementById(arguments[0])?.querySelector('[data-document-id]')?.dataset.documentId;
+  `, panelId)
+  assert.ok(documentId, 'The tab panel has no document session ID')
+  return JSON.parse(await readFile(join(state, 'data', 'drafts', `${documentId}.json`), 'utf8'))
 }
 
 async function prependToEditor(panelId, text) {

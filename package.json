@@ -1,11 +1,11 @@
 {
   "name": "typo",
-  "version": "0.3.9",
+  "version": "0.3.10",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit && vite build && node tests/worker-bundle.mjs",
     "test": "vitest run",
     "tauri": "tauri",
     "test:native": "node tests/native.mjs",
